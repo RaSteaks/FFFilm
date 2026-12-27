@@ -6,7 +6,7 @@ import Darwin
 /// Disk backing bounds the output working set for large 16-bit scans.
 /// Source decoders can still allocate internally; their peak is measured in integration tests.
 nonisolated enum NegativeRaster {
-    static func write(_ image: CIImage, context: CIContext, format: NegativeFormat, preserveAlpha: Bool = false, to url: URL, progress: (@Sendable (Double) -> Void)? = nil, regionImage: ((CGRect) -> CIImage)? = nil) throws {
+    static func write(_ image: CIImage, context: CIContext, format: NegativeFormat, preserveAlpha: Bool = false, to url: URL, progress: (@Sendable (Double) -> Void)? = nil, regionImage: ((CGRect) throws -> CIImage)? = nil) throws {
         let width = Int(image.extent.width), height = Int(image.extent.height)
         let depth = format == .jpg ? 8 : 16
         let rowBytes = width * (depth == 16 ? 8 : 4)
@@ -31,9 +31,15 @@ nonisolated enum NegativeRaster {
         }
         defer { munmap(memory, length) }
         let page = Int(getpagesize())
-        for start in stride(from: 0, to: height, by: 256) {
+        // Keep about 1.5 MP of output per submission. A fixed row count
+        // repeatedly re-renders the halo on narrow frames and creates huge
+        // intermediate surfaces on landscape strips. Alignment also keeps
+        // the half-resolution reflection and quarter-resolution inhibitor
+        // grids in phase from stripe to stripe.
+        let stripeRows = min(512, max(64, (1_572_864 / width / 64) * 64))
+        for start in stride(from: 0, to: height, by: stripeRows) {
             try Task.checkCancellation()
-            let rows = min(256, height - start)
+            let rows = min(stripeRows, height - start)
             let region = CGRect(x: image.extent.minX, y: image.extent.maxY - CGFloat(start + rows), width: CGFloat(width), height: CGFloat(rows))
             try autoreleasepool {
                 try NegativePixels.renderBitmap(regionImage?(region) ?? image, context: context, toBitmap: memory.advanced(by: start * rowBytes), rowBytes: rowBytes,

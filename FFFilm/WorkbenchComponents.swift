@@ -141,17 +141,96 @@ struct Detail: View {
 }
 
 struct WorkbenchPressStyle: ButtonStyle {
+    var disabledOpacity: Double = 0.38
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(.rect)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.68 : 1) : 0.38)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.68 : 1) : disabledOpacity)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
             .animation(reduceMotion ? nil : .snappy(duration: 0.12), value: configuration.isPressed)
     }
 }
+
+#if os(iOS)
+/// The system switch keeps a white thumb whatever its tint, which disappears
+/// on the app's white accent. Invert the thumb with the track instead.
+struct WorkbenchSwitchStyle: ToggleStyle {
+    @Environment(\.labelsVisibility) private var labelsVisibility
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            if labelsVisibility != .hidden {
+                configuration.label
+                Spacer(minLength: 0)
+            }
+            track(configuration.isOn)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .onTapGesture { configuration.isOn.toggle() }
+                .gesture(SwitchSlide(isOn: configuration.$isOn))
+                // The row supplies its own padding around a 28pt switch.
+                .padding(.vertical, -8)
+        }
+        .opacity(isEnabled ? 1 : 0.38)
+        .sensoryFeedback(.impact(weight: .light), trigger: configuration.isOn)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+
+    private func track(_ on: Bool) -> some View {
+        Capsule()
+            .fill(on ? Palette.text : Color(white: 0.35))
+            .frame(width: 60, height: 28)
+            .overlay(alignment: on ? .trailing : .leading) {
+                Capsule().fill(on ? Palette.background : .white)
+                    // Stretches on its way across, then settles.
+                    .keyframeAnimator(initialValue: CGFloat(36), trigger: on && !reduceMotion) { thumb, width in
+                        thumb.frame(width: width, height: 22)
+                    } keyframes: { _ in
+                        CubicKeyframe(44, duration: 0.11)
+                        SpringKeyframe(36, duration: 0.3, spring: .bouncy)
+                    }
+                    .padding(3)
+            }
+            .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.15), value: on)
+    }
+}
+
+/// Reject vertical drags before the recognizer takes the touch from the
+/// surrounding Form. Checking only at the end also prevents the row scrolling.
+private struct SwitchSlide: UIGestureRecognizerRepresentable {
+    @Binding var isOn: Bool
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            let movement = pan.translation(in: nil)
+            return abs(movement.x) > abs(movement.y)
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        guard pan.state == .ended else { return }
+        let delta = pan.translation(in: nil)
+        guard abs(delta.x) >= 10, abs(delta.x) > abs(delta.y) else { return }
+        isOn = delta.x > 0
+    }
+}
+#endif
 
 struct PresetButtonStyle: ButtonStyle {
     let selected: Bool
@@ -271,6 +350,15 @@ enum Palette {
 }
 
 extension View {
+    /// Sheets and covers don't inherit a toggle style, so each one applies it.
+    func workbenchSwitches() -> some View {
+        #if os(iOS)
+        toggleStyle(WorkbenchSwitchStyle())
+        #else
+        self
+        #endif
+    }
+
     func fieldPicker(compact: Bool) -> some View {
         pickerStyle(.menu)
             .labelsHidden()

@@ -2,7 +2,9 @@ import Foundation
 
 // MARK: - Catalog
 
-enum CameraManufacturer: String, Codable, CaseIterable, Hashable {
+// The bundled catalog is an immutable value graph. Its decoding and the
+// synthesized conformances of nested records can run off the UI actor.
+nonisolated enum CameraManufacturer: String, Codable, CaseIterable, Hashable {
     case arri = "ARRI"
     case sony = "SONY"
     case canon = "CANON"
@@ -12,12 +14,12 @@ enum CameraManufacturer: String, Codable, CaseIterable, Hashable {
     case apple = "APPLE"
 }
 
-enum CaptureSourceType: String, Codable, Hashable {
+nonisolated enum CaptureSourceType: String, Codable, Hashable {
     case camera
     case proRes = "prores"
 }
 
-enum RateModel: String, Codable, Hashable {
+nonisolated enum RateModel: String, Codable, Hashable {
     case reference
     case unavailable
     case appleTarget = "apple-target"
@@ -27,13 +29,13 @@ enum RateModel: String, Codable, Hashable {
 }
 
 /// Optical crop relative to the resolution's base area, independent of encoded pixels.
-struct SensorCrop: Codable, Hashable {
+nonisolated struct SensorCrop: Codable, Hashable {
     let minSensorFps: Double
     let factor: Double
 }
 
 /// Published reference at 24 fps; runtime anchors include the card's usable recording space.
-struct RecordingReference: Codable, Hashable {
+nonisolated struct RecordingReference: Codable, Hashable {
     let gbPerHour24: Double
     let maximumFps: Double
     let cardMinutes24: [String: Double]?
@@ -41,7 +43,7 @@ struct RecordingReference: Codable, Hashable {
     let frameRates: [Double]?
 }
 
-struct Resolution: Codable, Identifiable, Hashable {
+nonisolated struct Resolution: Codable, Identifiable, Hashable {
     let id: String
     let label: String
     let width: Int
@@ -59,14 +61,14 @@ struct Resolution: Codable, Identifiable, Hashable {
     let supportedCodecIds: [String]?
 }
 
-struct SensorMode: Codable, Identifiable, Hashable {
+nonisolated struct SensorMode: Codable, Identifiable, Hashable {
     let id: String
     let label: String
     let note: String
     let resolutions: [Resolution]
 }
 
-struct CameraProfile: Codable, Identifiable, Hashable {
+nonisolated struct CameraProfile: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let manufacturer: CameraManufacturer
@@ -88,7 +90,7 @@ struct CameraProfile: Codable, Identifiable, Hashable {
     var isStandaloneProRes: Bool { sourceType == .proRes }
 }
 
-struct CodecProfile: Codable, Identifiable, Hashable {
+nonisolated struct CodecProfile: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let family: String
@@ -99,13 +101,13 @@ struct CodecProfile: Codable, Identifiable, Hashable {
     let supportedCameraIds: [String]?
 }
 
-struct MediaProfile: Codable, Identifiable, Hashable {
+nonisolated struct MediaProfile: Codable, Identifiable, Hashable {
     let id: String
     let label: String
     let capacityGb: Double
 }
 
-struct CatalogData: Codable, Hashable {
+nonisolated struct CatalogData: Codable, Hashable {
     let cameras: [CameraProfile]
     let codecs: [CodecProfile]
     let mediaOptions: [MediaProfile]
@@ -382,13 +384,14 @@ enum ShutterLight: String, CaseIterable, Identifiable, Codable {
 
 /// Presets opt into exact fractional cadence; typed decimals are never reinterpreted.
 enum ShutterFramePreset: String, CaseIterable, Identifiable {
-    case fractional24, fractional30, fractional60, fps24, fps25, fps30, fractional100Over3, fps48, fps50, fps60, fps120
+    case fractional24, fractional30, fractional60, fps24, fps25, fps30, fractional100Over3, fps48, fps50, fps60, fractional120, fps120
     var id: Self { self }
     var fps: Double {
         switch self {
         case .fractional24: 24_000 / 1_001
         case .fractional30: 30_000 / 1_001
         case .fractional60: 60_000 / 1_001
+        case .fractional120: 120_000 / 1_001
         // Three 100 Hz light periods per frame in the 50 Hz mains model; do not truncate to 33.333.
         case .fractional100Over3: 100.0 / 3
         case .fps24: 24
@@ -405,6 +408,7 @@ enum ShutterFramePreset: String, CaseIterable, Identifiable {
         case .fractional24: "23.976 (24000/1001)"
         case .fractional30: "29.97 (30000/1001)"
         case .fractional60: "59.94 (60000/1001)"
+        case .fractional120: "119.88 (120000/1001)"
         case .fractional100Over3: "33.333 (100/3)"
         default: "\(Int(fps)) fps"
         }
@@ -414,10 +418,10 @@ enum ShutterFramePreset: String, CaseIterable, Identifiable {
     /// Catalog tables use nominal decimal keys; only catalog selections are mapped to rational rates.
     static func recordingCadence(_ fps: Double) -> Double {
         switch fps {
-        case 23.976: 24_000 / 1_001
-        case 29.97: 30_000 / 1_001
-        case 59.94: 60_000 / 1_001
-        case 119.88: 120_000 / 1_001
+        case 23.976: Self.fractional24.fps
+        case 29.97: Self.fractional30.fps
+        case 59.94: Self.fractional60.fps
+        case 119.88: Self.fractional120.fps
         default: fps
         }
     }
@@ -427,15 +431,16 @@ enum ShutterFramePreset: String, CaseIterable, Identifiable {
         case .fractional24: "23.976"
         case .fractional30: "29.97"
         case .fractional60: "59.94"
+        case .fractional120: "119.88"
         case .fractional100Over3: "33.333"
         default: String(Int(fps))
         }
     }
 
-    /// Dial stops in ascending cadence. 100/3 is a capture cadence only, matching the presets menu.
+    /// Preserve exact imported high-speed cadences on the capture dial only.
     static func dialPresets(for field: ShutterInputField) -> [Self] {
         allCases
-            .filter { field == .sensorFps || $0 != .fractional100Over3 }
+            .filter { field == .sensorFps || ($0 != .fractional100Over3 && $0 != .fractional120) }
             .sorted { $0.fps < $1.fps }
     }
 }
@@ -582,6 +587,7 @@ struct ShutterCalculation: Equatable, Hashable {
     var playbackSpeed: Double? = nil
     var durationMultiplier: Double? = nil
     var matchesLightCycles: Bool? = nil
+    var maximumMatchesLightCycles: Bool? = nil
     var candidates: [ShutterCandidate] = []
     // Separate from exact candidates so matching mode never replaces its target exposure.
     var compromise: ShutterCompromise? = nil

@@ -2,6 +2,8 @@ import XCTest
 
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 final class FFFilmUITests: XCTestCase {
@@ -12,9 +14,19 @@ final class FFFilmUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    // Existing tool tests explicitly select their entry point. Registration
+    // arguments do not overwrite the persistent first-launch choice.
+    @MainActor private func toolsApplication() -> XCUIApplication {
+        let app = XCUIApplication()
+        #if os(iOS)
+        app.launchArguments += ["-fffilm.camera.home", "tools"]
+        #endif
+        return app
+    }
+
     @MainActor
     func testCalculatorLaunchesWithCoreControls() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launch()
         // Identifiers only: the simulator language may differ from English.
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "app-title").firstMatch.waitForExistence(timeout: 5))
@@ -78,8 +90,9 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     func testRecordingTasksSeparateInputsAndPreserveDuration() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
         app.launch()
         let picker = app.segmentedControls["recording-task-picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
@@ -176,7 +189,7 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     func testAppLanguageSwitchesImmediatelyAndPersists() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
         app.launch()
@@ -230,13 +243,13 @@ final class FFFilmUITests: XCTestCase {
         // Relaunch under the opposite system language to prove the explicit choice wins.
         app.terminate()
         app.launchEnvironment.removeValue(forKey: "FFFILM_UI_RESET_LANGUAGE")
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-fffilm.camera.home", "tools"]
         app.launch()
         selectTab("settings", in: app)
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 3))
         choose("简体中文", picker: "app-language-picker", in: app)
         app.terminate()
-        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-fffilm.camera.home", "tools"]
         app.launch()
         selectTab("settings", in: app)
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 3))
@@ -244,13 +257,15 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     func testBottomTabsKeepSettingsAndCalculatorStateIndependent() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
         app.launch()
         let tabBar = app.tabBars.firstMatch
         XCTAssertTrue(tabBar.waitForExistence(timeout: 5))
-        // Negative preview adds a fourth workspace without changing calculator state.
-        XCTAssertEqual(tabBar.buttons.count, 4)
+        // The middle action opens the camera over the four persistent tools.
+        XCTAssertEqual(tabBar.buttons.count, 5)
+        XCTAssertTrue(tabBar.buttons["Shoot"].exists)
         XCTAssertFalse(app.segmentedControls["calculator-view-picker"].exists)
         XCTAssertFalse(app.buttons["settings-action"].exists)
         for destination in ["rate", "shutter", "settings"] {
@@ -283,6 +298,8 @@ final class FFFilmUITests: XCTestCase {
         settingsScreenshot.lifetime = .keepAlways
         add(settingsScreenshot)
         XCTAssertFalse(app.buttons["settings-done"].exists)
+        // Photo settings are only offered in the camera.
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "camera-edges-picker").firstMatch.exists)
         let picker = app.descendants(matching: .any).matching(identifier: "storage-unit-picker").firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 3))
         let selectedUnit = (picker.value as? String ?? "") + " " + picker.label
@@ -329,11 +346,45 @@ final class FFFilmUITests: XCTestCase {
     }
 
     @MainActor
+    func testLargeTextKeepsRecordingResultAndActionsOnScreen() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        let app = toolsApplication()
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_CAMERA_MEMORY"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_SUMMARY"] = "1"
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-fffilm.storage-unit", "decimal",
+                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        let answer = app.descendants(matching: .any).matching(identifier: "plan-capacity-output").firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 5))
+        let window = app.windows.firstMatch.frame
+        XCTAssertTrue(window.contains(answer.frame))
+        XCTAssertTrue(answer.label.contains("16.07 TB") || (answer.value as? String)?.contains("16.07 TB") == true)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Accessible recording estimate"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let addButton = app.buttons["summary-add"].firstMatch
+        reveal(addButton, in: app)
+        XCTAssertGreaterThanOrEqual(addButton.frame.minX, window.minX)
+        XCTAssertLessThanOrEqual(addButton.frame.maxX, window.maxX)
+        XCTAssertLessThanOrEqual(addButton.frame.maxY, app.tabBars.firstMatch.frame.minY + 1)
+        let visible = XCTAttachment(screenshot: app.screenshot())
+        visible.name = "Accessible recording actions above the tab bar"
+        visible.lifetime = .keepAlways
+        add(visible)
+        addButton.tap()
+        let total = app.descendants(matching: .any).matching(identifier: "summary-total").firstMatch
+        XCTAssertTrue(total.waitForExistence(timeout: 3))
+    }
+
+    @MainActor
     func testIPadWorkbenchAndCatalogKeepVisibleContext() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { return }
         XCUIDevice.shared.orientation = .portrait
         defer { XCUIDevice.shared.orientation = .portrait }
-        let app = XCUIApplication()
+        let app = toolsApplication()
+        app.launchEnvironment["FFFILM_UI_RESET_SHUTTER"] = "1"
         app.launch()
         for _ in 0..<30 where app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height {
             Thread.sleep(forTimeInterval: 0.2)
@@ -349,6 +400,17 @@ final class FFFilmUITests: XCTestCase {
             XCTAssertLessThan(rateResult.frame.minY, rateControls.frame.minY)
         }
 
+        selectTab("shutter", in: app)
+        let shutterControls = app.descendants(matching: .any).matching(identifier: "shutter-controls").firstMatch
+        let shutterResult = app.descendants(matching: .any).matching(identifier: "shutter-results").firstMatch
+        XCTAssertTrue(shutterControls.waitForExistence(timeout: 3))
+        // The shutter layout needs 760pt plus two 12pt page gutters.
+        if app.windows.firstMatch.frame.width >= 784 {
+            XCTAssertLessThan(shutterControls.frame.maxX, shutterResult.frame.minX)
+            XCTAssertTrue(app.buttons["shutter-save-setup"].firstMatch.isHittable)
+            XCTAssertTrue(app.buttons["shutter-copy-action"].firstMatch.isHittable)
+        }
+        selectTab("rate", in: app)
         XCUIDevice.shared.orientation = .landscapeLeft
         // Rotation is asynchronous in XCTest; wait for the app window's
         // geometry before checking the responsive two-column placement.
@@ -359,8 +421,6 @@ final class FFFilmUITests: XCTestCase {
         XCTAssertLessThan(rateControls.frame.maxX, rateResult.frame.minX)
 
         selectTab("shutter", in: app)
-        let shutterControls = app.descendants(matching: .any).matching(identifier: "shutter-controls").firstMatch
-        let shutterResult = app.descendants(matching: .any).matching(identifier: "shutter-results").firstMatch
         XCTAssertTrue(shutterControls.waitForExistence(timeout: 3))
         if app.windows.firstMatch.frame.width >= splitWindowWidth {
             XCTAssertLessThan(shutterControls.frame.maxX, shutterResult.frame.minX)
@@ -387,7 +447,7 @@ final class FFFilmUITests: XCTestCase {
         guard UIDevice.current.userInterfaceIdiom == .phone else { return }
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launch()
         for _ in 0..<30 where app.windows.firstMatch.frame.width <= app.windows.firstMatch.frame.height {
             Thread.sleep(forTimeInterval: 0.2)
@@ -406,7 +466,7 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     func testDurationInputValidationResetAndUndo() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         // Number formatting is locale-dependent; pin the language for value checks.
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
@@ -440,17 +500,22 @@ final class FFFilmUITests: XCTestCase {
         #else
         let field = app.textFields["capture-duration"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String ?? "", "8.00")
+        XCTAssertEqual(field.value as? String ?? "", "8")
 
         // Decimal typing must survive intermediate states ("2" alone is valid).
         enterText("2.5", into: field, in: app)
         finishDurationEditing(app)
-        XCTAssertEqual(field.value as? String ?? "", "2.50")
+        XCTAssertEqual(field.value as? String ?? "", "2.5")
+        enterText("00:28:01", into: field, in: app)
+        finishDurationEditing(app)
+        XCTAssertEqual(field.value as? String, "00:28:01")
+        XCTAssertTrue(app.toolbars.buttons["summary-add"].firstMatch.isEnabled)
 
         // Out-of-range input keeps the last valid plan and surfaces an inline error.
         enterText("30", into: field, in: app)
         finishDurationEditing(app)
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "duration-error").firstMatch.waitForExistence(timeout: 2))
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "duration-pending").firstMatch.exists)
         XCTAssertEqual(field.value as? String ?? "", "30")
         #endif
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "rate-results").firstMatch.exists)
@@ -462,7 +527,7 @@ final class FFFilmUITests: XCTestCase {
         #if os(iOS)
         assertDuration(4, 0, 0, in: app)
         #else
-        XCTAssertEqual(field.value as? String ?? "", "4.00")
+        XCTAssertEqual(field.value as? String ?? "", "4")
         #endif
         XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "duration-error").firstMatch.exists)
         #if os(macOS)
@@ -478,21 +543,83 @@ final class FFFilmUITests: XCTestCase {
         undo.tap()
         assertDuration(4, 0, 0, in: app)
         #else
-        XCTAssertEqual(field.value as? String, "8.00")
+        XCTAssertEqual(field.value as? String, "8")
         undo.tap()
-        XCTAssertEqual(field.value as? String, "4.00")
+        XCTAssertEqual(field.value as? String, "4")
         #endif
         XCTAssertFalse(undo.exists)
     }
 
     #if os(iOS)
+    @MainActor
+    func testRecordingCardLimitAndBackupDrafts() throws {
+        let app = toolsApplication()
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-fffilm.storage-unit", "decimal"]
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_CAMERA_MEMORY"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_SUMMARY"] = "1"
+        app.launch()
+        func control(_ id: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: id).firstMatch
+        }
+        let duration = control("duration-quick-1")
+        XCTAssertTrue(control("recording-task-picker").waitForExistence(timeout: 5))
+        reveal(duration, in: app); duration.tap()
+        let plan = control("plan-backup")
+        reveal(plan, in: app); plan.tap()
+        let proxy = app.textFields["plan-proxy"]
+        let free = app.textFields["plan-free"]
+        let addButton = app.buttons["summary-add"].firstMatch
+        enterText("241", into: proxy, in: app)
+        enterText("2499", into: free, in: app)
+        dismissKeyboardFocus(in: app)
+        let warning = control("plan-insufficient")
+        XCTAssertTrue(warning.waitForExistence(timeout: 3))
+        XCTAssertTrue(warning.label.contains("1 GB"), warning.label)
+        reveal(warning, in: app)
+        let backup = XCTAttachment(screenshot: app.screenshot())
+        backup.name = "Backup budget short by 1 GB"
+        backup.lifetime = .keepAlways; add(backup)
+        enterText("2500", into: free, in: app)
+        XCTAssertFalse(warning.exists)
+        enterText("12.3.4", into: proxy, in: app)
+        XCTAssertTrue(control("plan-invalid-space").waitForExistence(timeout: 3))
+        XCTAssertFalse(addButton.isEnabled)
+        XCTAssertFalse(app.buttons["copy-action"].firstMatch.isEnabled)
+        enterText("241", into: proxy, in: app)
+        dismissKeyboardFocus(in: app)
+        XCTAssertTrue(addButton.isEnabled)
+
+        choose("Recording time", picker: "recording-task-picker", in: app)
+        let runtime = control("card-runtime-output")
+        XCTAssertTrue(runtime.label.contains("00:56:00"))
+        choose("75", picker: "capture-sensor-fps", in: app)
+        XCTAssertTrue(runtime.label.contains("00:17:55"))
+        choose("1 TB", picker: "capture-media", in: app)
+        let confirm = app.buttons["capture-confirm-fps"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        XCTAssertTrue(confirm.label.contains("75") && confirm.label.contains("35"))
+        XCTAssertTrue(runtime.label.contains("00:19:12"))
+        XCTAssertFalse(app.buttons["copy-action"].firstMatch.isEnabled)
+        reveal(confirm, in: app)
+        let review = XCTAttachment(screenshot: app.screenshot())
+        review.name = "Card limit from 75 to 35 fps"
+        review.lifetime = .keepAlways; add(review)
+        confirm.tap()
+        choose("2 TB", picker: "capture-media", in: app)
+        XCTAssertTrue(runtime.label.contains("00:38:24"))
+        XCTAssertTrue(addButton.isEnabled && !confirm.exists)
+    }
+
     /// XCTest sheet hit-testing is unreliable on the available macOS host, so
     /// the summary sheet flow runs on iOS only (AGENT.md, camera catalog).
     @MainActor
     func testSummaryAddsDuplicatesTotalsAndClears() throws {
-        let app = XCUIApplication()
-        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        let app = toolsApplication()
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-fffilm.storage-unit", "decimal"]
         app.launchEnvironment["FFFILM_UI_RESET_SUMMARY"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_CAMERA_MEMORY"] = "1"
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
         app.launch()
         let addButton = app.buttons["summary-add"].firstMatch
         XCTAssertTrue(addButton.waitForExistence(timeout: 5))
@@ -513,7 +640,12 @@ final class FFFilmUITests: XCTestCase {
         let entries = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'summary-entry-'"))
         XCTAssertTrue(entries.firstMatch.waitForExistence(timeout: 3))
-        XCTAssertEqual(entries.count, 2)
+        // A List only materializes visible rows. Check the actual count and
+        // amount for two 8-hour ProRes 422 setups (421.2 GB each).
+        let count = app.staticTexts["summary-sheet-count"].firstMatch
+        let total = app.descendants(matching: .any).matching(identifier: "summary-sheet-total").firstMatch
+        XCTAssertEqual(count.label, "2 setups")
+        XCTAssertTrue(total.label.contains("842 GB") || (total.value as? String) == "842 GB")
         XCTAssertTrue(entries.firstMatch.staticTexts["Project FPS"].exists)
         XCTAssertFalse(entries.firstMatch.staticTexts["Sensor FPS"].exists)
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "summary-sheet-total").firstMatch.exists)
@@ -524,8 +656,31 @@ final class FFFilmUITests: XCTestCase {
 
         app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'summary-remove-'")).firstMatch.tap()
-        let oneLeft = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 1"), object: entries)
-        XCTAssertEqual(XCTWaiter.wait(for: [oneLeft], timeout: 3), .completed)
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "1 setup", timeout: 3))
+        XCTAssertTrue(total.label.contains("421 GB") || (total.value as? String) == "421 GB")
+        XCTAssertEqual(entries.count, 1)
+
+        // Editing a clock time must recalculate the full row, not just its
+        // leading hour. 90 minutes of this ProRes setup take 78.975 GB.
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'summary-edit-'")).firstMatch.tap()
+        let duration = app.textFields["summary-duration"]
+        XCTAssertTrue(duration.waitForExistence(timeout: 3))
+        let apply = app.buttons["summary-edit-apply"]
+        let clear = app.buttons["summary-clear-duration"]
+        clear.tap()
+        duration.typeText("1:60:00")
+        XCTAssertFalse(apply.isEnabled)
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "summary-duration-error").firstMatch.exists)
+        clear.tap()
+        duration.typeText("1:30:00")
+        XCTAssertTrue(apply.isEnabled)
+        let edited = XCTAttachment(screenshot: app.screenshot())
+        edited.name = "Edit recording time in the shooting-day summary"
+        edited.lifetime = .keepAlways
+        add(edited)
+        apply.tap()
+        XCTAssertTrue(duration.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(total.label.contains("79 GB") || (total.value as? String) == "79 GB")
 
         // Clearing every entry is destructive, so it asks once before emptying the list.
         app.buttons["summary-clear"].firstMatch.tap()
@@ -544,7 +699,7 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     private func shutterApp() -> XCUIApplication {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         // Each workflow starts clean; the relaunch test explicitly removes this opt-in.
         app.launchEnvironment["FFFILM_UI_RESET_SHUTTER"] = "1"
         // FPS import copies RATE's cadence; start from the default camera format.
@@ -568,7 +723,7 @@ final class FFFilmUITests: XCTestCase {
     private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
         let window = app.windows.firstMatch.frame
         for _ in 0 ..< 10 {
-            if element.isHittable, !coveredByMeter(element, in: app) { break }
+            if element.isHittable, !coveredByBottomControls(element, in: app) { break }
             guard element.exists else { break }
             // Short drags avoid the momentum oscillation full swipes cause around partially
             // clipped fields. They run in the page gutter: a drag that starts on a dial or the
@@ -582,16 +737,20 @@ final class FFFilmUITests: XCTestCase {
             }
         }
         XCTAssertTrue(element.isHittable, "never became hittable: \(element)")
-        XCTAssertFalse(coveredByMeter(element, in: app), "still under the result meter: \(element)")
+        XCTAssertFalse(coveredByBottomControls(element, in: app), "still under the result meter or tabs: \(element)")
     }
 
-    /// XCTest reports elements under the pinned iPhone result meter as hittable, so taps would
-    /// land on the meter or whatever it covers. Elements inside the meter (or an in-page result
-    /// panel, which never overlaps other content) are not covered.
+    /// XCTest can report a control as hittable when it sits behind the
+    /// floating tabs or a pinned readout. An inline result scrolls under
+    /// the tabs too, particularly with accessibility text sizes.
     @MainActor
-    private func coveredByMeter(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
+    private func coveredByBottomControls(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
         #if os(iOS)
-        let meter = app.descendants(matching: .any).matching(identifier: "rate-results").firstMatch
+        let tabs = app.tabBars.firstMatch
+        if tabs.exists, tabs.frame.intersects(element.frame) { return true }
+        let meter = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier IN %@", ["rate-results", "shutter-live-result"])
+        ).firstMatch
         guard meter.exists, !meter.frame.contains(element.frame) else { return false }
         return element.frame.intersects(meter.frame)
         #else
@@ -616,10 +775,11 @@ final class FFFilmUITests: XCTestCase {
         #endif
         // Keyboard insets and the app's focus-centering task must settle before selecting text.
         Thread.sleep(forTimeInterval: 0.6)
-        if field.identifier == "shutter-shutterDenominator" {
-            // Exercise the expression field's visible clear action instead of token-selection gestures.
-            let clear = app.buttons["shutter-clear-time"]
+        if field.identifier == "shutter-shutterDenominator" || field.identifier == "shutter-display-rates" {
+            // A text-selection gesture can replace only one token of a fraction or list.
+            let clear = app.buttons[field.identifier == "shutter-display-rates" ? "shutter-clear-displays" : "shutter-clear-time"]
             if clear.isEnabled { clear.tap() }
+            XCTAssertFalse(clear.isEnabled)
             if !text.isEmpty { field.typeText(text) }
             XCTAssertEqual(field.value as? String ?? "", text.isEmpty ? field.placeholderValue ?? "" : text)
             return
@@ -639,12 +799,12 @@ final class FFFilmUITests: XCTestCase {
         #endif
     }
 
-    /// A focused field keeps its keyboard toolbar over the lower form; dismiss
-    /// it so the next reveal works on a calm layout.
+    /// The active field may offer an inline or keyboard action. End editing
+    /// before revealing the next row of the form.
     @MainActor
     private func dismissKeyboardFocus(in app: XCUIApplication) {
         #if os(iOS)
-        for identifier in ["shutter-done", "DONE"] where app.buttons[identifier].exists {
+        for identifier in ["shutter-done", "plan-done", "DONE"] where app.buttons[identifier].exists {
             app.buttons[identifier].tap()
             Thread.sleep(forTimeInterval: 0.3)
             return
@@ -841,6 +1001,14 @@ final class FFFilmUITests: XCTestCase {
         }
         let control = app.descendants(matching: .any).matching(identifier: picker).firstMatch
         reveal(control, in: app)
+        #if os(iOS)
+        // The settings show every choice at once instead of a menu.
+        let option = control.buttons[label].firstMatch
+        if option.exists {
+            option.tap()
+            return
+        }
+        #endif
         control.tap()
         #if os(macOS)
         // macOS exposes SwiftUI menu actions with a shared identifier; the visible
@@ -884,8 +1052,36 @@ final class FFFilmUITests: XCTestCase {
         rig("A")
         XCTAssertEqual(app.textFields["shutter-sensorFps"].value as? String, "23.")
         XCTAssertFalse(app.staticTexts["shutter-time-primary"].exists)
+        #if os(iOS)
+        // Replacing a pending value restores the result and its actions.
+        // The dial must remain above the tabs for the next tap.
+        let recoveringDial = app.descendants(matching: .any).matching(identifier: "shutter-dial-sensorFps").firstMatch
+        reveal(recoveringDial, in: app)
+        let originalFrame = recoveringDial.frame
+        let tabTop = app.tabBars.firstMatch.frame.minY
+        let draftImage = XCTAttachment(screenshot: app.screenshot())
+        draftImage.name = "Shutter dial before recovery"
+        draftImage.lifetime = .keepAlways
+        add(draftImage)
+        stepDial(recoveringDial, by: 1)
+        let restoredImage = XCTAttachment(screenshot: app.screenshot())
+        restoredImage.name = "Shutter dial after recovery"
+        restoredImage.lifetime = .keepAlways
+        add(restoredImage)
+        XCTAssertLessThanOrEqual(recoveringDial.frame.maxY, tabTop + 1,
+                                 "Recovery moved the dial from \(originalFrame) to \(recoveringDial.frame)")
+        XCTAssertTrue(recoveringDial.isHittable)
+        #endif
         chooseFrameRate(50, label: "50 fps", field: "sensorFps", in: app)
         let save = app.buttons["shutter-save-setup"]
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let recovered = XCTAttachment(screenshot: app.screenshot())
+            recovered.name = "iPad recovered rig and save action"
+            recovered.lifetime = .keepAlways
+            add(recovered)
+        }
+        #endif
         reveal(save, in: app); save.tap()
         let name = app.textFields["shutter-record-name"]
         XCTAssertTrue(name.waitForExistence(timeout: 3))
@@ -915,7 +1111,14 @@ final class FFFilmUITests: XCTestCase {
         let info = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "shutter-record-info-")).firstMatch
         info.tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Synthetic UI fixture")).firstMatch.waitForExistence(timeout: 3))
-        app.buttons["Restore to camera A"].tap()
+        let restore = app.buttons["shutter-detail-restore"]
+        XCTAssertEqual(restore.label, "Restore to camera A")
+        XCTAssertTrue(restore.isHittable)
+        let detailImage = XCTAttachment(screenshot: app.screenshot())
+        detailImage.name = "Restore from setup details with field notes"
+        detailImage.lifetime = .keepAlways
+        add(detailImage)
+        restore.tap()
         XCTAssertTrue(app.segmentedControls["shutter-rig"].waitForExistence(timeout: 3))
         rig("B")
         reveal(library, in: app); library.tap()
@@ -1080,12 +1283,38 @@ final class FFFilmUITests: XCTestCase {
         let check = app.switches["shutter-light-check"]
         reveal(check, in: app)
         check.tap()
+        #if os(iOS)
+        XCTAssertEqual(check.value as? String, "1")
+        #endif
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "shutter-light-source").firstMatch.waitForExistence(timeout: 3))
         XCTAssertEqual(app.staticTexts["shutter-angle-output"].label, "180°")
         reveal(app.staticTexts["shutter-angle-output"], in: app)
+        // At 60 fps the 50 Hz mains model gives a 216° reference, separate from the 180° target.
+        XCTAssertTrue(app.staticTexts["216° · 1/100 s"].exists)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "Shutter matching with light check"
         attachment.lifetime = .keepAlways
         add(attachment)
+        #if os(iOS)
+        if app.windows.firstMatch.frame.width < 600 {
+            // Scroll in the gutter, away from the frame-rate dials. The compact
+            // readout must retain the matching target, not the flicker candidate.
+            let jump = app.buttons["shutter-live-result"]
+            for _ in 0..<3 where !jump.exists {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.75))
+                    .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.2)))
+            }
+            XCTAssertTrue(jump.waitForExistence(timeout: 3))
+            XCTAssertTrue(jump.label.contains("180°") && jump.label.contains("1/120 s"), jump.label)
+            let live = XCTAttachment(screenshot: app.screenshot())
+            live.name = "Live shutter result beside controls"
+            live.lifetime = .keepAlways
+            add(live)
+            jump.tap()
+            XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
+            XCTAssertTrue(app.staticTexts["shutter-angle-output"].isHittable)
+        }
+        #endif
     }
 
     @MainActor
@@ -1175,13 +1404,12 @@ final class FFFilmUITests: XCTestCase {
         #else
         details.tap()
         #endif
-        let compromiseExpanded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            resultText().contains("Worst cycle deviation: 0.090909 cycles")
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [compromiseExpanded], timeout: 3), .completed, resultText())
+        // Wait on a single element. Repeatedly reading the whole expanded tree can
+        // exhaust the wait before the first predicate evaluation completes.
+        let compromiseOutput = app.descendants(matching: .any).matching(identifier: "shutter-compromise-output").firstMatch
+        XCTAssertTrue(compromiseOutput.waitForExistence(timeout: 5), resultText())
         XCTAssertTrue(resultText().contains("Worst cycle deviation: 0.090909 cycles"), resultText())
         XCTAssertTrue(resultText().contains("50 Hz · 0.909091 cycles · nearest 1"), resultText())
-        let compromiseOutput = app.descendants(matching: .any).matching(identifier: "shutter-compromise-output").firstMatch
         reveal(compromiseOutput, in: app)
         let compromiseImage = XCTAttachment(screenshot: app.screenshot())
         compromiseImage.name = "Multi-display compromise reference"
@@ -1208,15 +1436,21 @@ final class FFFilmUITests: XCTestCase {
         // Accessibility frame subtraction can return 43.99999999999994 for 44pt.
         XCTAssertGreaterThanOrEqual(importButton.frame.height + 1e-6, 44)
         #endif
-        let placement = XCTAttachment(screenshot: app.screenshot())
+        let placement = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         placement.name = "Shutter camera FPS inline import"
         placement.lifetime = .keepAlways
         add(placement)
         importButton.tap()
         app.buttons["shutter-import-capture"].firstMatch.tap()
         XCTAssertEqual(app.textFields["shutter-sensorFps"].value as? String, "24")
+        let feedback = app.descendants(matching: .any).matching(identifier: "shutter-import-feedback").firstMatch
+        // AppKit exposes static text through AXValue, UIKit through AXLabel.
+        let importedText = feedback.label + " " + (feedback.value as? String ?? "")
+        XCTAssertTrue(importedText.contains("Imported camera rate 24 fps"), importedText)
+        XCTAssertFalse(importedText.localizedCaseInsensitiveContains("project"), importedText)
         enter("48", field: "sensorFps", in: app)
         finishEditing(app)
+        XCTAssertFalse(feedback.exists)
         #if os(macOS)
         app.typeKey("1", modifierFlags: .command)
         #else
@@ -1246,8 +1480,9 @@ final class FFFilmUITests: XCTestCase {
 
     @MainActor
     func testCameraCatalogFavoritesAndDetails() throws {
-        let app = XCUIApplication()
+        let app = toolsApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchEnvironment["FFFILM_UI_RESET_LANGUAGE"] = "1"
         app.launch()
         let library = app.buttons["camera-library"]
         XCTAssertTrue(library.waitForExistence(timeout: 5))
@@ -1255,7 +1490,7 @@ final class FFFilmUITests: XCTestCase {
         let favorites = app.descendants(matching: .any).matching(identifier: "camera-favorites").firstMatch
         XCTAssertTrue(favorites.waitForExistence(timeout: 3))
         let search = app.searchFields.firstMatch
-        XCTAssertTrue(search.exists)
+        XCTAssertTrue(search.waitForExistence(timeout: 3))
         activateCameraControl(search)
         search.typeText("MAVO")
         // A specific match proves filtering finished before exercising the row actions.
@@ -1269,15 +1504,19 @@ final class FFFilmUITests: XCTestCase {
         if !wasFavorite { activateCameraControl(favorite) }
         XCTAssertEqual(favorite.value as? String, "Favorite")
         activateCameraControl(camera)
-        XCTAssertTrue(app.buttons["favorite-toggle-\(cameraID)"].waitForExistence(timeout: 3))
+        // The iPad sidebar and detail both have a favorite button for the
+        // selected camera. Operate explicitly on the detail after navigation.
+        let detail = app.descendants(matching: .any).matching(identifier: "camera-detail").firstMatch
+        let detailFavorite = detail.buttons["favorite-toggle-\(cameraID)"].firstMatch
+        XCTAssertTrue(detailFavorite.waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["Sensor"].exists)
         let earlier = app.buttons["favorite-move-earlier"]
         XCTAssertTrue(earlier.exists)
         if !wasFavorite {
             activateCameraControl(earlier)
             activateCameraControl(app.buttons["favorite-move-later"])
-            activateCameraControl(app.buttons["favorite-toggle-\(cameraID)"])
-            XCTAssertEqual(app.buttons["favorite-toggle-\(cameraID)"].value as? String, "Not favorite")
+            activateCameraControl(detailFavorite)
+            XCTAssertEqual(detailFavorite.value as? String, "Not favorite")
             XCTAssertFalse(earlier.exists)
         }
         let attachment = XCTAttachment(screenshot: app.screenshot())
@@ -1290,7 +1529,10 @@ final class FFFilmUITests: XCTestCase {
     @MainActor
     func testMacWorkbenchToolbarAndKeyboardActions() throws {
         let app = XCUIApplication()
-        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        app.launchEnvironment["FFFILM_UI_CLIPBOARD"] = clipboard.name.rawValue
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "-fffilm.app-language", "en"]
         app.launch()
         XCTAssertTrue(app.popUpButtons["more-action"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(app.toolbars.buttons["copy-action"].exists)
@@ -1299,7 +1541,8 @@ final class FFFilmUITests: XCTestCase {
         XCTAssertTrue(switcher.exists)
         XCTAssertTrue(switcher.radioButtons["Shutter"].firstMatch.exists)
         XCTAssertFalse(app.staticTexts["Recording calculator"].exists)
-        let rateScreenshot = XCTAttachment(screenshot: app.screenshot())
+        // A macOS application screenshot also includes the surrounding desktop.
+        let rateScreenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         rateScreenshot.name = "Native macOS recording workbench"
         rateScreenshot.lifetime = .keepAlways
         add(rateScreenshot)
@@ -1319,12 +1562,20 @@ final class FFFilmUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "summary-total").firstMatch.exists)
         app.typeKey("c", modifierFlags: [.command, .shift])
         XCTAssertEqual(app.buttons["copy-action"].firstMatch.label, "Copied")
+        XCTAssertTrue(clipboard.string(forType: .string)?.contains("08:00:00") == true)
         let duration = app.textFields["capture-duration"].firstMatch
         enterText("0.004", into: duration, in: app)
         finishDurationEditing(app)
         XCTAssertEqual(duration.value as? String, "0.004")
         let copiedDuration = app.descendants(matching: .any).matching(identifier: "record-time-output").firstMatch
-        XCTAssertTrue(copiedDuration.label.contains("00:00:14") || (copiedDuration.value as? String)?.contains("00:00:14") == true)
+        // The editor updates before focus loss commits the result. Wait for
+        // the readout itself, then verify the actual handoff as well.
+        let applied = XCTNSPredicateExpectation(predicate: NSPredicate(
+            format: "label CONTAINS %@ OR value CONTAINS %@", "00:00:14.4", "00:00:14.4"
+        ), object: copiedDuration)
+        XCTAssertEqual(XCTWaiter.wait(for: [applied], timeout: 3), .completed, copiedDuration.debugDescription)
+        app.typeKey("c", modifierFlags: [.command, .shift])
+        XCTAssertTrue(clipboard.string(forType: .string)?.contains("00:00:14.4") == true)
         enterText("30", into: duration, in: app)
         finishDurationEditing(app)
         XCTAssertFalse(app.toolbars.buttons["summary-add"].firstMatch.isEnabled)

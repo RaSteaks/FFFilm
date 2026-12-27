@@ -121,13 +121,65 @@ struct NegativeStoreTests {
         #expect(library.saved.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
-    private func photoStore(_ library: StubNegativePhotoLibrary) async throws -> NegativeStore {
+    @Test func styledSaveKeepsTheLookSelectedBeforePermissionAndComparison() async throws {
+        let suite = "fffilm-style-snapshot-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = FilmLookPreferences(defaults: defaults)
+        let library = StubNegativePhotoLibrary()
+        let store = try await photoStore(library, preferences: prefs)
+        let base = store.base
+        store.filmLook = .film(.ektar100)
+        store.setComparingOriginal(true)
+        library.holdAuthorization = true
+        store.saveToPhotos()
+        try await waitFor { library.authorization != nil }
+        prefs[.film(.ektar100)] = 0
+        library.authorization?.resume(returning: true)
+        library.authorization = nil
+        try await waitUntilIdle(store)
+        #expect(library.saved.first?.lastPathComponent.contains("-ektar100-") == true)
+        #expect(store.base == base)
+        store.export(.png)
+        try await waitUntilIdle(store)
+        #expect(store.share?.url.lastPathComponent.contains("-positive-") == true)
+        store.share = nil
+
+        // Signal export must bypass the current film, while Photos always
+        // receives display pixels. Neither operation changes the selection.
+        let source = URL.temporaryDirectory.appendingPathComponent("log-\(UUID()).tiff")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let chart = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 96, height: 64))
+        try CameraColor.videoOriginal(chart, signal: .appleLog2).write(to: source)
+        store.setInputType(.slide)
+        #expect(!store.hasSourceSignal)
+        store.loadFile(source)
+        try await waitUntilIdle(store)
+        #expect(store.hasSourceSignal && store.exportsOriginal)
+        store.filmLook = .film(.gold200)
+        store.export(.tiff, originalSignal: true)
+        try await waitUntilIdle(store)
+        let shared = try #require(store.share)
+        let reopened = try await NegativeRenderer().load(shared.url)
+        #expect(reopened.filePixels?.isSceneReferred == true && store.filmLook == .film(.gold200))
+        store.share = nil
+        prefs[.film(.gold200)] = 0
+        library.holdAuthorization = false
+        store.saveToPhotos()
+        try await waitUntilIdle(store)
+        #expect(library.saved.last?.lastPathComponent.contains("-sdr-") == true)
+        #expect(store.photoNotice == AppText.localized("negative.photos.sdrSaved"))
+        store.setInputType(.colorNegative)
+        #expect(!store.hasSourceSignal)
+    }
+
+    private func photoStore(_ library: StubNegativePhotoLibrary, preferences: FilmLookPreferences? = nil) async throws -> NegativeStore {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("photo-test-\(UUID()).tiff")
         defer { try? FileManager.default.removeItem(at: file) }
         let image = CIImage(color: CIColor(red: 0.6, green: 0.4, blue: 0.2))
             .cropped(to: CGRect(x: 0, y: 0, width: 96, height: 64))
         try NegativePixels.context().writeTIFFRepresentation(of: image, to: file, format: .RGBA16, colorSpace: NegativePixels.display)
-        let store = NegativeStore(photoLibrary: library)
+        let store = NegativeStore(photoLibrary: library, lookPreferences: preferences)
         store.loadFile(file); try await waitUntilIdle(store)
         store.selectBase(); try await waitUntilIdle(store)
         store.confirmBase(); try await waitUntilIdle(store)
@@ -432,7 +484,7 @@ struct NegativeStoreTests {
         camera.deliver(asset)
         try await waitFor { store.asset != nil }
         let tapped = CGPoint(x: 0.3, y: 0.1)
-        store.filmLook = .triX400
+        store.filmLook = .film(.triX400)
         store.setComparingOriginal(true)
         store.selectBase(at: tapped)
         #expect(camera.requestedLock && store.phase == .locking && !store.isComparingOriginal)
@@ -440,6 +492,11 @@ struct NegativeStoreTests {
         camera.deliver(asset, frozenForSampling: true)
         try await waitFor { store.candidate != nil }
         #expect(store.point == tapped && store.captureLocked && !store.live)
+        store.cancelSampling()
+        #expect(store.live && !store.captureLocked && !store.sampling && !camera.requestedLock)
+        store.selectBase(at: tapped)
+        camera.deliver(asset, frozenForSampling: true)
+        try await waitFor { store.candidate != nil }
         #expect(abs(try #require(store.candidate).red - 0.6) < 0.001)
         store.selectSamplePoint(CGPoint(x: 0.5, y: 0.5))
         try await waitUntilIdle(store)
@@ -448,7 +505,7 @@ struct NegativeStoreTests {
         try await waitUntilIdle(store)
         store.confirmBase()
         try await waitUntilIdle(store)
-        #expect(store.showsPositive && store.live && !store.sampling && store.filmLook == .triX400)
+        #expect(store.showsPositive && store.live && !store.sampling && store.filmLook == .film(.triX400))
         #expect(camera.storedBase == store.base && store.base != nil)
         // Camera positives are displayed from source pixels without a CPU bitmap.
         #expect(store.imageState.cameraImage != nil && store.base != nil)
@@ -460,6 +517,7 @@ struct NegativeStoreTests {
         try await waitFor { store.sampling }
         store.cancelSampling()
         #expect(store.base == committed && camera.storedBase == committed && store.live && store.showsPositive)
+        #expect(store.captureLocked && camera.requestedLock)
         store.startCamera()
         try await waitFor { store.base == nil }
         #expect(camera.storedBase == nil && !store.showsPositive)
@@ -512,13 +570,13 @@ struct NegativeStoreTests {
         try context.writeTIFFRepresentation(of: image, to: file, format: .RGBA16, colorSpace: NegativePixels.display)
         let store = NegativeStore()
         store.loadFile(file); try await waitUntilIdle(store)
-        store.filmLook = .portra400
+        store.filmLook = .film(.portra400)
         store.selectBase(); try await waitUntilIdle(store)
         store.confirmBase(); try await waitUntilIdle(store)
         store.displayNeeds(2200)
         try await waitFor { store.imageState.positive?.width == 2200 }
         let calibrated = try #require(store.displayed), base = try #require(store.base)
-        #expect(store.showsPositive && store.filmLook == .portra400)
+        #expect(store.showsPositive && store.filmLook == .film(.portra400))
         #expect(store.imageState.original?.width == 1800)
         // A temporary original comparison gets the same zoom tier without another pinch.
         store.setComparingOriginal(true)
@@ -526,7 +584,7 @@ struct NegativeStoreTests {
         #expect(store.displayed === store.imageState.original)
         store.setComparingOriginal(false)
         #expect(store.displayed === calibrated && store.displayLimit == 2200)
-        #expect(store.filmLook == .portra400 && store.base == base && store.canExport)
+        #expect(store.filmLook == .film(.portra400) && store.base == base && store.canExport)
         store.suspend()
     }
 
@@ -590,7 +648,7 @@ struct NegativeStoreTests {
             try #require(store.base != nil)
         }
         let loaded = try #require(store.asset), base = store.base
-        store.filmLook = .portra400; store.outputName = "Roll7"; store.setComparingOriginal(true)
+        store.filmLook = .film(.portra400); store.outputName = "Roll7"; store.setComparingOriginal(true)
         try #require(store.canExport)
 
         store.startCamera()
@@ -604,7 +662,7 @@ struct NegativeStoreTests {
             camera.deliver(frame, acknowledge: { continuation.resume() })
         }
         #expect(!store.isCamera && !store.paused && store.asset === loaded && store.canExport)
-        #expect(store.filmLook == .portra400 && store.outputName == "Roll7")
+        #expect(store.filmLook == .film(.portra400) && store.outputName == "Roll7")
         #expect(store.base == base && store.isComparingOriginal)
 
         store.startCamera()
@@ -745,7 +803,12 @@ nonisolated private final class StubNegativeCamera: NegativeCameraCapture, @unch
         handler?("negative.error.interrupted")
     }
     func sampleWhenLocked() { lock.withLock { lockRequested = true } }
-    func setBase(_ value: NegativeBase?) { lock.withLock { base = value } }
+    func setBase(_ value: NegativeBase?) {
+        lock.withLock {
+            base = value
+            if value == nil { lockRequested = false }
+        }
+    }
     func freeze(_ value: Bool) {}
     func stop() {}
     func focus(_ point: CGPoint) { lock.withLock { focusedPoint = point } }

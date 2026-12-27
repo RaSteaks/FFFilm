@@ -163,6 +163,33 @@ struct FilmFrameDetectionTests {
     @Test func singleGapAndUnequalFrameLengthsRemainSupported() {
         expectBoundaries(detect(strip(gaps: [276..<284])), [280])
         expectBoundaries(detect(strip(gaps: [166..<174, 386..<394])), [170, 390])
+
+        // Two 6×4.5 exposures fill one 6×9 slot. A 6×4.5 and a 6×7
+        // nearly fill two 6×6 slots, in either order.
+        let examples: [(length: Int, bands: [Int], stripe: Int?)] = [
+            (1440, [240, 480, 600, 720, 960, 1200], nil),
+            (1440, [240, 480, 630, 720, 960, 1200], 630),
+            (1112, [160, 320, 440, 632, 792, 952], nil),
+            (1112, [160, 320, 512, 632, 792, 952], nil),
+            (1112, [160, 320, 410, 632, 792, 952], 410)
+        ]
+        for horizontal in [false, true] {
+            let layout = FilmLayout(horizontal: horizontal)
+            for (length, bands, stripe) in examples {
+                let width = horizontal ? length : 160, height = horizontal ? 160 : length
+                let pitches = FilmScanAnalysis.preferredPitches(layout: layout, override: .film120,
+                                                                length: Double(length), cross: 160)
+                let pixels = strip(horizontal: horizontal, length: length, gaps: bands.map { ($0 - 4)..<($0 + 4) })
+                var performance = FilmPerformance()
+                let result = FilmFrameDetection.analyze(pixels: pixels, width: width, height: height,
+                    performance: &performance, preferredPitches: pitches, format: .film120)
+                let expected = bands.filter { $0 != stripe }
+                expectBoundaries(result.splitFrames, expected, horizontal: horizontal, length: length)
+                let merged = FilmFrameDetection.optimizedGaps(result.gaps, pixels: pixels, width: width,
+                    height: height, preferredPitches: pitches, format: .film120)
+                #expect(merged == result.gaps)
+            }
+        }
     }
 
     @Test func faintBaseIsNotLostToTextureElsewhereInTheScan() {
@@ -187,6 +214,49 @@ struct FilmFrameDetectionTests {
             return color
         }
         expectBoundaries(detect(pixels), [200, 400])
+    }
+
+    @Test func slantedSeamsNarrowerThanTheirSweepPreserveBothCorners() throws {
+        for horizontal in [true, false] {
+            for sign in [-1, 1] {
+                let pixels = strip(horizontal: horizontal, gaps: []) { along, across, color in
+                    let position = along - sign * Int((Double(across - 80) / 16).rounded())
+                    return (198..<202).contains(position) || (398..<402).contains(position) ? orange : color
+                }
+                let result = FilmFrameDetection.analyze(pixels: pixels,
+                    width: horizontal ? 600 : 160, height: horizontal ? 160 : 600)
+                expectBoundaries(result.splitFrames, [200, 400], horizontal: horizontal)
+                try #require(result.candidates.count == 3)
+                #expect(result.gaps.allSatisfy { $0.slope * Double(sign) > 0.04 && $0.quality > 0 })
+                let left = result.candidates[0].crop, right = result.candidates[1].crop
+                #expect((horizontal ? left.x + left.width : left.y + left.height) * 600 >= 203)
+                #expect((horizontal ? right.x : right.y) * 600 <= 197)
+            }
+        }
+    }
+
+    @Test func unevenIlluminationAcrossTwoRailsDoesNotHideTheGaps() throws {
+        for horizontal in [true, false] {
+            let pixels = strip(horizontal: horizontal, gaps: [196..<204, 396..<404]) { _, across, color in
+                let sample = across < 25 || across >= 135 ? orange : color
+                let gain = 0.68 + Double(across) * 0.002
+                return RGB(UInt8(Double(sample.x) * gain), UInt8(Double(sample.y) * gain), UInt8(Double(sample.z) * gain))
+            }
+            let result = FilmFrameDetection.analyze(pixels: pixels,
+                width: horizontal ? 600 : 160, height: horizontal ? 160 : 600)
+            expectBoundaries(result.splitFrames, [200, 400], horizontal: horizontal)
+            let rails = try #require(result.rails)
+            #expect(rails.gradient.x > 50)
+            // The dim-side click is intentionally far from the uncorrected
+            // center color. Both orientations should retain the physical rails.
+            var performance = FilmPerformance()
+            let sampled = FilmFrameDetection.analyze(pixels: pixels,
+                width: horizontal ? 600 : 160, height: horizontal ? 160 : 600,
+                performance: &performance, baseColor: rails.first, baseCrossPosition: rails.fraction)
+            #expect(sampled.rails == rails)
+            expectBoundaries(sampled.splitFrames, [200, 400], horizontal: horizontal)
+        }
+        #expect(FilmRailEvidence(fraction: 0.09, first: .zero, last: SIMD3(205, 137, 83), tolerance: 10) == nil)
     }
 
     @Test func thinGapsSurviveLongStripPreview() {
@@ -285,6 +355,89 @@ struct FilmFrameDetectionTests {
         let result = FilmFrameDetection.analyze(pixels: pixels, width: 1200, height: 160)
         #expect(result.gaps.count == 3)
         #expect(result.gaps.allSatisfy { $0.center < 0.6 })
+    }
+
+    @Test(arguments: [300, 500, 515]) func missingInteriorBandRequiresLocalEvidenceAndIgnoresOffGridStripes(stripe: Int) throws {
+        // Move the same scene stripe from a fully observed interval into the
+        // double interval around the missing 600 boundary. The trailer is off-grid.
+        let measured = [196..<204, 396..<404, 796..<804, 996..<1004, (stripe - 4)..<(stripe + 4)]
+        for horizontal in [false, true] {
+            for hasBase in [true, false] {
+                let pixels = strip(horizontal: horizontal, length: 1270, gaps: measured) { position, _, color in
+                    hasBase && (570..<630).contains(position) ? orange : color
+                }
+                let result = FilmFrameDetection.analyze(pixels: pixels, width: horizontal ? 1270 : 160,
+                                                       height: horizontal ? 160 : 1270)
+                let expected = hasBase ? [200, 400, 600, 800, 1000] : [200, 400, 800, 1000]
+                expectBoundaries(result.splitFrames, expected, horizontal: horizontal, length: 1270)
+                if hasBase {
+                    let predicted = result.gaps.first { $0.inferred }
+                    let inferred = try #require(predicted)
+                    #expect(inferred.quality == 0 && abs(inferred.center * 1270 - 600) <= 1)
+                } else { #expect(result.gaps.allSatisfy { !$0.inferred }) }
+            }
+        }
+    }
+
+    @Test func pairedPerforationsDistinguishMixedHalfFramesFromSceneStripes() {
+        // Four perforations span 84 pixels, just under 0.55 of the 160-pixel
+        // strip. A second row of holes independently confirms this spacing.
+        let length = 1008
+        for horizontal in [true, false] {
+            let width = horizontal ? length : 160, height = horizontal ? 160 : length
+            for (paired, stripe) in [(true, 420), (false, 420), (true, 438)] {
+                let positions = [168, 336, stripe, 504, 672, 840]
+                let gaps = positions.map { ($0 - 4)..<($0 + 4) }
+                let pixels = strip(horizontal: horizontal, length: length, gaps: gaps) { position, across, color in
+                    guard across < 25 || across >= 135 else { return color }
+                    if (7..<14).contains(position % 21), across < 25 || paired { return RGB(repeating: 255) }
+                    return orange
+                }
+                let layout = FilmScanAnalysis.layout(width: width, height: height, properties: [:],
+                    pixels: pixels, previewWidth: width, previewHeight: height, frames: [])
+                let pitch = layout.perforationPitch.map { $0 * Double(length) }
+                #expect((pitch != nil) == paired)
+                // Identical nominal hints alone must not preserve a centered stripe.
+                var performance = FilmPerformance()
+                let result = FilmFrameDetection.analyze(pixels: pixels, width: width, height: height,
+                    performance: &performance, preferredPitches: [84, 168], perforationPitch: pitch)
+                let expected = paired && stripe == 420 ? positions : [168, 336, 504, 672, 840]
+                expectBoundaries(result.splitFrames, expected, horizontal: horizontal, length: length)
+                let merged = FilmFrameDetection.optimizedGaps(result.gaps, pixels: pixels, width: width, height: height,
+                    preferredPitches: [84, 168], perforationPitch: pitch, rails: result.rails)
+                #expect(merged == result.gaps)
+            }
+
+            // On a shorter roll the half-pitch itself is a viable grid.
+            // One central stripe cannot establish it. Independent end frames
+            // still support a half-frame roll even if the 480 gap is missing.
+            for (length, bands) in [(1200, [240, 480, 600, 720, 960]), (720, [120, 240, 360, 480, 600]),
+                                    (720, [120, 240, 360, 600])] {
+                let width = horizontal ? length : 160, height = horizontal ? 160 : length
+                let pixels = strip(horizontal: horizontal, length: length, gaps: bands.map { ($0 - 4)..<($0 + 4) })
+                var performance = FilmPerformance()
+                let result = FilmFrameDetection.analyze(pixels: pixels, width: width, height: height,
+                    performance: &performance, preferredPitches: [120, 240], format: .film135)
+                let expected = length == 1200 ? [240, 480, 720, 960] : bands
+                expectBoundaries(result.splitFrames, expected, horizontal: horizontal, length: length)
+                let merged = FilmFrameDetection.optimizedGaps(result.gaps, pixels: pixels, width: width,
+                    height: height, preferredPitches: [120, 240], format: .film135)
+                #expect(merged == result.gaps)
+            }
+        }
+    }
+
+    @Test func aSharperStripeInTheSameSlotLosesToBothNeighboringIntervals() {
+        // The two-pixel scene stripe at 614 has stronger local quality than
+        // the wider physical gap at 600. Both qualify for the same slot.
+        let pixels = strip(length: 1200, gaps: [
+            196..<204, 396..<404, 592..<608, 613..<615, 796..<804, 996..<1004
+        ])
+        var performance = FilmPerformance()
+        let result = FilmFrameDetection.analyze(pixels: pixels, width: 1200, height: 160,
+                                                performance: &performance, preferredPitches: [207])
+        expectBoundaries(result.splitFrames, [200, 400, 600, 800, 1000], length: 1200)
+        #expect(result.gaps.allSatisfy { !$0.inferred })
     }
 
     @Test func irregularWeakBandsDoNotEstablishAnExtrapolatedFrameGrid() {

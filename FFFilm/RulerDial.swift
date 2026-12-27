@@ -9,7 +9,7 @@ import SwiftUI
 /// so parking beside a typed custom value, or scrolling to reflect an external change,
 /// never rewrites the model.
 struct RulerDial<Value: Hashable>: View {
-    enum Face { case ruler, verticalWheel }
+    enum Face { case ruler, cameraRuler, verticalWheel }
     let values: [Value]
     /// The model's value when it is one of the stops; nil when it holds a custom value.
     let selection: Value?
@@ -72,6 +72,16 @@ struct RulerDial<Value: Hashable>: View {
     private var restingIndex: Int? { Self.index(of: selection ?? parking, in: values) }
     private var vertical: Bool { face == .verticalWheel }
 
+    private var dialHeight: CGFloat {
+        switch face {
+        case .ruler: height
+        // The camera caps captions at XXL. Preserve those labels and the
+        // full tick marks without scaling the empty space over the picture.
+        case .cameraRuler: min(height, 56)
+        case .verticalWheel: spacing * 3
+        }
+    }
+
     private var scrollingStops: some View {
         let vertical = self.vertical
         return GeometryReader { proxy in
@@ -129,7 +139,7 @@ struct RulerDial<Value: Hashable>: View {
 
     var body: some View {
         scrollingStops
-            .frame(height: vertical ? spacing * 3 : height)
+            .frame(height: dialHeight)
             .mask {
                 // Fade the ends so the ruler reads as continuing beyond the card.
                 LinearGradient(stops: [.init(color: .clear, location: 0),
@@ -252,6 +262,8 @@ struct RulerDial<Value: Hashable>: View {
                 .foregroundStyle(selected || notch ? Palette.text : Palette.muted)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
+                // Upright on a camera held sideways; elsewhere the turn is zero.
+                .cameraUpright()
                 .frame(maxHeight: .infinity, alignment: .bottom)
             Canvas { context, size in
                 // One major tick per stop, longer at notches, with quarter-step minor ticks.

@@ -375,6 +375,8 @@ struct FilmExportSheet: View {
 struct FilmExportStatusView: View {
     let controller: FilmExportController
     @State private var detailsExpanded = false
+    @State private var collapsedJobID: UUID?
+    @State private var confirmsClear = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func motion(_ animation: Animation) -> Animation { FilmMotion.resolve(animation, reduceMotion: reduceMotion) }
@@ -390,8 +392,41 @@ struct FilmExportStatusView: View {
     var body: some View {
         // The container stays mounted so the insertion and removal below can animate.
         Group {
-            if let job = controller.job { panel(job).transition(panelTransition) }
+            if let job = controller.job {
+                // Collapsing the panel is presentation state. A new job always opens expanded.
+                if collapsedJobID == job.id && !controller.isRunning {
+                    HStack {
+                        Button(filmText("查看导出任务", "Show export job")) { collapsedJobID = nil }
+                            .accessibilityIdentifier("film-export-show-status")
+                        Spacer()
+                        saveReminder
+                    }.padding(10)
+                } else {
+                    panel(job).transition(panelTransition)
+                }
+            }
         }.animation(motion(FilmMotion.panelIn), value: controller.job != nil)
+            .confirmationDialog(filmText("清除本次导出记录？", "Clear this export record?"),
+                                isPresented: $confirmsClear, titleVisibility: .visible) {
+                Button(filmText("清除记录", "Clear record"), role: .destructive) { controller.clearJob() }
+                Button(filmText("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(filmText("已导出的文件会保留。清除后无法继续此任务或核对其已交文件。",
+                              "Exported files will stay on disk. You will lose the ability to resume this job or verify its files."))
+            }
+    }
+
+    @ViewBuilder private var saveReminder: some View {
+        if let workspace = controller.workspace {
+            if controller.isRunning {
+                Text(filmText("保存批次仅记录当前进度，导出结束后请再次保存。",
+                              "Saving captures current progress. Save the batch again when export ends."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if workspace.hasUnsavedExportChanges {
+                Label(filmText("交付记录已更新，请保存批次。", "Delivery record updated. Save the batch."), systemImage: "externaldrive")
+                    .font(.caption)
+            }
+        }
     }
 
     private func panel(_ job: FilmExportJob) -> some View {
@@ -420,7 +455,17 @@ struct FilmExportStatusView: View {
                         Text(deferred.joined(separator: "\n")).font(.caption).textSelection(.enabled)
                     }
                 }
-                if controller.isVerifying { ProgressView(filmText("核对已交文件…", "Checking delivered files…")) }
+                if controller.isVerifying {
+                    HStack {
+                        ProgressView(filmText("核对已交文件…", "Checking delivered files…"))
+                        Button(filmText("取消核对", "Cancel verification")) { controller.cancelVerification() }
+                            .accessibilityIdentifier("film-export-cancel-verification")
+                    }
+                } else if controller.verificationPaused {
+                    Button(filmText("重新核对已交文件", "Recheck delivered files")) { controller.verifyPublishedFiles() }
+                        .accessibilityIdentifier("film-export-recheck")
+                }
+                saveReminder
                 if controller.needsRecoveryDirectory {
                     Button(filmText("重新选择交付文件夹", "Reconnect delivery folder")) { controller.chooseRecoveryDirectory() }
                 }
@@ -475,7 +520,7 @@ struct FilmExportStatusView: View {
                 }.disabled(controller.cancellationRequested)
                     .accessibilityIdentifier("film-export-cancel")
             } else {
-                // The most useful recovery step leads; Close stays last and quiet.
+                // Keep destructive removal separate from closing the status panel.
                 if controller.canResume {
                     Button(filmText("继续剩余", "Resume remaining")) { controller.resume() }
                         .buttonStyle(primary: !controller.canRetry || job.phase == .cancelled)
@@ -490,7 +535,10 @@ struct FilmExportStatusView: View {
                     Button(filmText("在 Finder 中显示", "Show in Finder")) { controller.revealFiles() }
                         .accessibilityIdentifier("film-export-reveal")
                 }
-                Button(filmText("关闭", "Close")) { controller.clearJob() }
+                Button(filmText("清除记录…", "Clear record…"), role: .destructive) { confirmsClear = true }
+                    .disabled(controller.isVerifying)
+                    .accessibilityIdentifier("film-export-clear-record")
+                Button(filmText("收起", "Collapse")) { collapsedJobID = job.id }
                     .accessibilityIdentifier("film-export-dismiss-status")
             }
         }.controlSize(.small)
@@ -538,6 +586,9 @@ struct FilmExportStatusView: View {
             }
             return files
         }
+        if controller.needsVerification {
+            return filmText("交付记录待核对", "Delivery record unverified")
+        }
         if job.pendingCount > 0 { return filmText("导出已取消", "Export cancelled") }
         if job.failedCount > 0 {
             return job.completedCount > 0 ? filmText("部分文件导出失败", "Some files failed")
@@ -557,6 +608,7 @@ struct FilmExportStatusView: View {
 
     private func symbol(_ job: FilmExportJob) -> String {
         if controller.isRunning { return "arrow.down.circle" }
+        if controller.needsVerification { return "clock" }
         if job.pendingCount > 0 { return "stop.circle" }
         return job.failedCount > 0 ? "exclamationmark.triangle" : "checkmark.circle"
     }

@@ -1,5 +1,6 @@
 #if os(iOS)
 import AVFoundation
+import OSLog
 import UIKit
 
 /// The shared detent cue for the frame-rate, media, film-look and duration dials: a soft,
@@ -10,19 +11,14 @@ import UIKit
 /// - the ambient audio session follows the Ring/Silent switch and mixes with other audio;
 /// - detents closer than `minimumInterval` are skipped, and quick spins play quieter, so a
 ///   fling sounds like a soft ratchet rather than a buzz;
-/// - the audio engine pauses after a short idle period.
+/// - playback ends with each cue. No continuously running mixer is necessary.
 @MainActor
 final class DialFeedback {
     static let shared = DialFeedback()
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private let sound = DialSound()
     private let haptic = UIImpactFeedbackGenerator(style: .soft)
-    private var click: AVAudioPCMBuffer?
-    private var notchClick: AVAudioPCMBuffer?
-    private var configured = false
     private var lastCue: TimeInterval = 0
-    private var idleTask: Task<Void, Never>?
 
     /// Faster detents are dropped rather than queued, which is what keeps a fling soft.
     private let minimumInterval: TimeInterval = 0.035
@@ -46,62 +42,75 @@ final class DialFeedback {
         let pace = min(1, max(0.35, interval / restingInterval))
         haptic.impactOccurred(intensity: (notch ? 0.7 : 0.4) * pace)
         if UserDefaults.standard.object(forKey: "fffilm.dialSound") as? Bool != false {
-            playClick(notch: notch, level: Float(pace))
-            pauseWhenIdle()
+            Task { [sound] in await sound.play(notch: notch, level: Float(pace), requested: now) }
         }
         haptic.prepare()
     }
+}
 
-    private func startAudioIfNeeded() {
-        if !configured {
-            configured = true
-            // Ambient: silent with the Ring/Silent switch and never interrupts the operator's audio.
-            try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
-            guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1) else { return }
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: format)
-            click = Self.tone(format: format, frequency: 1_150, duration: 0.014, amplitude: 0.09)
-            notchClick = Self.tone(format: format, frequency: 820, duration: 0.020, amplitude: 0.13)
+/// These cues end before the next allowed detent. A pair of short players
+/// avoids building a live RemoteIO mixer graph during camera interaction.
+/// All session and player calls are serialized off the main actor.
+private actor DialSound {
+    private var click: AVAudioPlayer?
+    private var notchClick: AVAudioPlayer?
+    private var retryAfter: TimeInterval = 0
+
+    func play(notch: Bool, level: Float, requested: TimeInterval) {
+        // A slow route change must not replay a backlog of stale detents.
+        guard requested >= retryAfter, ProcessInfo.processInfo.systemUptime - requested < 0.12 else { return }
+        do {
+            if click == nil {
+                // Ambient already mixes with other apps. The explicit mixing
+                // option is intended for playback and recording categories.
+                try AVAudioSession.sharedInstance().setCategory(.ambient)
+                notchClick = try Self.tone(frequency: 820, duration: 0.020, amplitude: 0.13)
+                click = try Self.tone(frequency: 1_150, duration: 0.014, amplitude: 0.09)
+            }
+            guard ProcessInfo.processInfo.systemUptime - requested < 0.12,
+                  let player = notch ? notchClick : click else { return }
+            player.volume = level
+            player.currentTime = 0
+            if player.play() { return }
+        } catch {
+            Logger(subsystem: "com.rasteaks.FFFilm", category: "DialSound").debug("Dial audio unavailable: \(error.localizedDescription)")
         }
-        // Route changes and interruptions stop the engine; restart on the next detent.
-        guard !engine.isRunning else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        engine.prepare()
-        try? engine.start()
+        // Keep haptics available and rebuild the players after an interruption.
+        click = nil
+        notchClick = nil
+        retryAfter = ProcessInfo.processInfo.systemUptime + 2
     }
 
-    private func playClick(notch: Bool, level: Float) {
-        startAudioIfNeeded()
-        guard engine.isRunning, let buffer = notch ? notchClick : click else { return }
-        player.volume = level
-        player.scheduleBuffer(buffer, at: nil, options: .interrupts)
-        if !player.isPlaying { player.play() }
-    }
-
-    private func pauseWhenIdle() {
-        idleTask?.cancel()
-        idleTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self else { return }
-            self.player.stop()
-            self.engine.pause()
+    /// AVAudioPlayer accepts a self-contained audio file. Wrap the same
+    /// soft attack and exponential decay in a tiny in-memory mono PCM WAV.
+    private static func tone(frequency: Double, duration: Double, amplitude: Double) throws -> AVAudioPlayer {
+        let rate = 44_100
+        let frames = Int(Double(rate) * duration)
+        let byteCount = UInt32(frames * 2)
+        var data = Data(capacity: 44 + Int(byteCount))
+        func write<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
         }
-    }
-
-    /// A short sine "tock" with a soft attack and fast decay: no hard edge, no ringing tail.
-    private static func tone(format: AVAudioFormat, frequency: Double, duration: Double,
-                             amplitude: Float) -> AVAudioPCMBuffer? {
-        let frames = AVAudioFrameCount(format.sampleRate * duration)
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-              let samples = buffer.floatChannelData?[0] else { return nil }
-        buffer.frameLength = frames
-        for frame in 0 ..< Int(frames) {
-            let time = Double(frame) / format.sampleRate
+        data.append(contentsOf: "RIFF".utf8)
+        write(36 + byteCount)
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        write(UInt32(16))
+        write(UInt16(1)) // Linear PCM
+        write(UInt16(1)) // Mono
+        write(UInt32(rate))
+        write(UInt32(rate * 2))
+        write(UInt16(2))
+        write(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        write(byteCount)
+        for frame in 0..<frames {
+            let time = Double(frame) / Double(rate)
             let attack = min(1, time / 0.0015)
             let decay = exp(-time / (duration / 5))
-            samples[frame] = amplitude * Float(attack * decay * sin(2 * .pi * frequency * time))
+            let sample = amplitude * attack * decay * sin(2 * .pi * frequency * time)
+            write(Int16((sample * Double(Int16.max)).rounded()))
         }
-        return buffer
+        return try AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue)
     }
 }
 #endif

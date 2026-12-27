@@ -33,6 +33,17 @@ struct ShutterTests {
         #expect(settings.sensorFps == 24_000.0 / 1_001)
         #expect(abs(rational.shutterDenominator - decimal.shutterDenominator) > 1e-6)
 
+        // High-speed XAVC footage uses the exact 120000/1001 cadence on
+        // import. A typed decimal remains a different exposure.
+        settings.sensorFps = ShutterFramePreset.recordingCadence(119.88)
+        settings.angle = 180
+        let highSpeed = try #require(engine.calculateShutter(settings: settings).exposure)
+        #expect(abs(highSpeed.exposureSeconds - 1001.0 / 240000) < 1e-12)
+        #expect(DisplayFormat.shutterFrameRate(settings.sensorFps) == "119.88 (120000/1001)")
+        #expect(DisplayFormat.shutterFrameRate(119.88) == "119.88")
+        #expect(ShutterFramePreset.dialPresets(for: .sensorFps).contains(.fractional120))
+        #expect(!ShutterFramePreset.dialPresets(for: .projectFps).contains(.fractional120))
+
         // A truncated 33.333 would miss exact 10 ms exposure and three light periods per frame.
         settings.sensorFps = ShutterFramePreset.fractional100Over3.fps
         settings.angle = 120
@@ -132,10 +143,20 @@ struct ShutterTests {
         #expect(checked.status == .exceedsMaximum)
         #expect(checked.matchesLightCycles == false)
         #expect(checked.candidates.first?.exposure.angle == 216)
+        let copy = AppText.shutterSummary(settings: settings, calculation: checked)
+        #expect(copy.components(separatedBy: "100 Hz").count == 2)
         settings.targetAngle = 172.8
-        #expect(engine.calculateShutter(settings: settings).matchesLightCycles == true)
+        let limited = engine.calculateShutter(settings: settings)
+        #expect(limited.matchesLightCycles == true)
+        #expect(limited.maximumMatchesLightCycles == false)
+        #expect(AppText.shutterSummary(settings: settings, calculation: limited).contains(AppText.key("shutter.limitPartial")))
         settings.targetAngle = 172.8001
         #expect(engine.calculateShutter(settings: settings).matchesLightCycles == false)
+        settings.maxAngle = 216
+        let aligned = engine.calculateShutter(settings: settings)
+        #expect(aligned.matchesLightCycles == false && aligned.maximumMatchesLightCycles == true)
+        settings.checksFlicker = false
+        #expect(engine.calculateShutter(settings: settings).maximumMatchesLightCycles == nil)
     }
 
     @Test("Active fields reject invalid values instead of producing fallback results",
@@ -515,7 +536,13 @@ struct ShutterTests {
         store.importShutterFrameRates()
         #expect(store.shutterSettings.sensorFps == 60_000.0 / 1_001)
         #expect(store.shutterSettings.projectFps == 24)
-        store.importShutterFrameRates(includeProject: true)
+        store.shutterEditor.text[.projectFps] = "24."
+        store.updateShutterSettings(Double.nan, at: \.projectFps)
+        let cameraOnly = store.importShutterFrameRates()
+        #expect(cameraOnly.project == nil)
+        #expect(store.shutterEditor.text[.projectFps] == "24." && store.shutterSettings.projectFps.isNaN)
+        let both = store.importShutterFrameRates(includeProject: true)
+        #expect(both.project == 24_000.0 / 1_001 && store.shutterEditor.text[.projectFps] == nil)
         #expect(store.shutterSettings.projectFps == 24_000.0 / 1_001)
         #expect(store.shutterSettings.targetAngle == 172.8)
         #expect(store.shutterSettings.light == .mains60)

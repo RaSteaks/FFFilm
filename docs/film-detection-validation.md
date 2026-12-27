@@ -92,3 +92,18 @@ Automatic selection now detects stable, paired near-black SOURCE margins separat
 001.tif and 005.tif retained six frames in read-only validation. The first 001 frame was exported through the production renderer and visually inspected; its broad scanner border is removed, while a thin conservative rim may remain. The first 005 frame's left edge remains marked for review. Tests cover both orientations, a narrow dark edge subject, interior black content, halos and sharp transitions. Runtime evidence is in the user-selected artifact root under `black-border-001`.
 
 本轮原生界面工具的路径输入未能提交，未将新截图验收计为通过；实际原片检测及生产渲染器裁切导出已验证。原图未修改，不把“去黑边”解释为删除画面内所有深色像素。保守细边和欠曝分隔仍可人工微调。
+
+## Current detection changes / 本次识别改动
+
+The historical sample counts and timings above describe earlier revisions. Synthetic strips exercise weak boundaries with a scene stripe inside an established or missing transport interval. Real-scan accuracy, timing and operator savings still need to be measured on this revision.
+
+以上实扫结果和耗时来自早期版本。本次使用合成底扫验证了场景条纹落在完整或缺失走片周期间隔内时的欠曝分界。新算法的实扫精度、运行时间和人工节时仍待测量。
+
+- 分段证据按实际采样尺度、清晰度和距分段边缘的位置合并。无片边的两帧扫描若只有一处清晰实测分隔，仍用其颜色排除局部分段内不同色的重复纹理。整条分析用动态规划选择分界序列。
+- 135 全格周期内的可靠实测分隔，两侧都要符合成对齿孔实测的四孔间距。短卷若只有一条居中条纹支持半格周期，其余分隔仍符合全格周期，需再核对首尾是否都有完整半格。
+- 120 混合画幅分别核对分隔两侧的实测帧距。两个 6×4.5 画面可占据一个 6×9 的间距，6×4.5 和 6×7 也可跨越约两个 6×6 间距。已有可靠分隔时不再按等距补切。仅凭规格不添加分界。缺失分界仍需片基与两侧画面证据，纯推测位置不参与片基采样。
+- 全幅扫描经过命名或勾选后可以作为独立输出保留。此时「添加帧」从片头开始，保留全幅的标识、名称和导出勾选。自动分出多帧，或从单张扫描识别出更小的有效画面时，裁切结果与保留的全幅分别列出。重新识别优先匹配已有走片位置。手绘框的中心落在对应位置且有足够重叠时，可以补上尚未匹配的画面。已勾选、改名或用于校准的自动框即使失配也会保留。旧项目未记录程序生成的帧名时，纯数字名称也按可能的手动编号保留。
+- 原图片基样本先横向插值，再沿走片方向插值。手动取样与相邻分隔颜色相符时复用自动分析。没有可靠分隔或颜色冲突时，使用手动片基重新分析整图与分段，并从新的分隔重建采样。重算时仍会测量两侧片边，保留与取样位置的颜色相符的片边和光照梯度。若重算后找不到可靠画面，编辑器保留原裁切并提示手动检查。清除取样可恢复原来的自动识别依据。
+- 先拟合扫描仪外框。每侧最多选择 12 个初始采样位置，包含首尾画面。同侧有效样本之间按位置插值，采样失败时对相邻区间补读局部源像素。继续裁去片基时，整条扫描的同侧内缘、片边颜色和源图连续像素必须相互支持。证据不足时保留外框并提示复核。
+- 复核提示依据采样、分隔、几何和四边的独立证据。分数只用于提示，未经概率校准。复核顺序跟随当前片框顺序。拖动一条边后，位置未变的弱边继续参与复核；旋转后的画面隐藏原边界提示。导出只使用最终确定的裁切与旋转。
+- 后续实扫对比应按胶卷和扫描来源分开留样，分别记录整卷帧数、错切与漏切、四边误裁及残边宽度的 P95、需要调整的帧数、操作时间和峰值内存。优先核对 005 的欠曝分界、001 的扫描黑边，以及斜窄缝、横向照度变化和不规则走片叠加的样本。

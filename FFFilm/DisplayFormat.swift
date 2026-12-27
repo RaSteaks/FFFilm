@@ -5,6 +5,19 @@ enum DisplayFormat {
         value.formatted(.number.precision(.fractionLength(decimals)))
     }
 
+    /// Retain hundredths for low-rate formats such as 52.65 GB/h ProRes.
+    static func hourlyRate(_ gigabytes: Double, unit: StorageUnit) -> String {
+        let rate = unit.converted(decimalGB: gigabytes)
+        return rate.formatted(.number.precision(.fractionLength(1...(rate < 100 ? 2 : 1))))
+    }
+
+    /// The proxy label always specifies decimal GB, even on a GiB handoff.
+    /// Show up to one-byte precision without rounding a positive input to zero.
+    static func proxyGigabytes(_ value: Double) -> String {
+        if value > 0, value < 1e-9 { return "<" + number(1e-9, decimals: 9) }
+        return value.formatted(.number.grouping(.never).precision(.fractionLength(0...9)))
+    }
+
     /// Convert from canonical decimal GB, including the matching TB/TiB threshold.
     static func compactStorage(_ gigabytes: Double, unit: StorageUnit = .decimal) -> String {
         let value = unit.converted(decimalGB: gigabytes)
@@ -12,6 +25,12 @@ enum DisplayFormat {
             let small = value * unit.radix
             let label = unit == .decimal ? "MB" : "MiB"
             return small < 0.01 ? "<0.01 \(label)" : "\(number(small, decimals: small < 1 ? 2 : 1)) \(label)"
+        }
+        // Preserve useful precision for short takes. Rounding a 1.46 GB
+        // clip to a whole gigabyte hides nearly a third of its storage.
+        if value >= 1, value < 100 {
+            let places = value < 10 ? 2 : 1
+            return "\(value.formatted(.number.precision(.fractionLength(0...places)))) \(unit.symbol)"
         }
         return value >= unit.radix
             ? "\(number(value / unit.radix, decimals: 2)) \(unit.largeSymbol)"
@@ -23,7 +42,18 @@ enum DisplayFormat {
     }
 
     static func duration(_ hours: Double) -> String {
-        let totalSeconds = max(0, Int((hours * 3_600).rounded()))
+        duration(seconds: max(0, Int((hours * 3_600).rounded())))
+    }
+
+    /// Show only complete recordable seconds. Entering a rounded-up runtime
+    /// as a plan could otherwise require a second card. Match the small
+    /// floating-point allowance at exact card boundaries in requiredCards.
+    static func cardRuntime(_ hours: Double) -> String {
+        let seconds = hours * 3_600
+        return duration(seconds: max(0, Int((seconds + 2 * seconds.ulp).rounded(.down))))
+    }
+
+    private static func duration(seconds totalSeconds: Int) -> String {
         let days = totalSeconds / 86_400
         let remaining = totalSeconds % 86_400
         let time = String(
@@ -35,11 +65,17 @@ enum DisplayFormat {
         return days > 0 ? "\(days)d \(time)" : time
     }
 
-    /// A planned recording time as the duration wheel shows it: hours never roll into days,
-    /// so a full day reads 24:00:00. Card runtimes keep `duration`, which can exceed a day.
+    /// Planned hours never roll into days. Keep fractions from decimal-hour
+    /// entries, while whole-second wheel values still read HH:MM:SS.
     static func plannedDuration(_ hours: Double) -> String {
-        let totalSeconds = max(0, Int((hours * 3_600).rounded()))
-        return String(format: "%02d:%02d:%02d", totalSeconds / 3_600, (totalSeconds % 3_600) / 60, totalSeconds % 60)
+        let milliseconds = max(0, Int((hours * 3_600_000).rounded()))
+        let seconds = milliseconds / 1_000
+        var time = String(format: "%02d:%02d:%02d", seconds / 3_600, (seconds % 3_600) / 60, seconds % 60)
+        if milliseconds % 1_000 != 0 {
+            time += String(format: ".%03d", milliseconds % 1_000)
+            while time.last == "0" { time.removeLast() }
+        }
+        return time
     }
 
     static func humanDuration(_ hours: Double) -> String {
@@ -61,7 +97,7 @@ enum DisplayFormat {
     /// Settings shared with another operator retain exact fractional cadence. A typed
     /// decimal is only labeled rational when its stored value actually equals that preset.
     static func shutterFrameRate(_ value: Double) -> String {
-        let fractional: [ShutterFramePreset] = [.fractional24, .fractional30, .fractional60, .fractional100Over3]
+        let fractional: [ShutterFramePreset] = [.fractional24, .fractional30, .fractional60, .fractional120, .fractional100Over3]
         return fractional.first(where: { $0.fps == value })?.label ?? shutterNumber(value)
     }
 

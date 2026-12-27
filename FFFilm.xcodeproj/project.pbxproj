@@ -415,7 +415,16 @@
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				"ENABLE_USER_SELECTED_FILES[sdk=macosx*]" = readwrite;
-				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = InfoPlist.xcstrings;
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = (
+					InfoPlist.xcstrings,
+					CameraStocksLog2.plist,
+					Gold200Response.plist,
+					FilmDensity.plist,
+					GrainField.plist,
+					GrainField.metal,
+					SPEKTRAFILM_LICENSE.txt,
+					CHANGELOG.txt,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Configuration/FFFilm.iOS.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Configuration/FFFilm.iOS.plist;
@@ -438,6 +447,8 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 15.6;
 				MARKETING_VERSION = 1.1.1;
+				"MTLLINKER_FLAGS[sdk=iphone*]" = "$(inherited) -fcikernel";
+				"MTL_COMPILER_FLAGS[sdk=iphone*]" = "$(inherited) -fcikernel";
 				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -480,7 +491,16 @@
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				"ENABLE_USER_SELECTED_FILES[sdk=macosx*]" = readwrite;
-				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = InfoPlist.xcstrings;
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = (
+					InfoPlist.xcstrings,
+					CameraStocksLog2.plist,
+					Gold200Response.plist,
+					FilmDensity.plist,
+					GrainField.plist,
+					GrainField.metal,
+					SPEKTRAFILM_LICENSE.txt,
+					CHANGELOG.txt,
+				);
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Configuration/FFFilm.iOS.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Configuration/FFFilm.iOS.plist;
@@ -503,6 +523,8 @@
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 15.6;
 				MARKETING_VERSION = 1.1.1;
+				"MTLLINKER_FLAGS[sdk=iphone*]" = "$(inherited) -fcikernel";
+				"MTL_COMPILER_FLAGS[sdk=iphone*]" = "$(inherited) -fcikernel";
 				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;

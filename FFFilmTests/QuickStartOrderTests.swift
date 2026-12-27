@@ -14,6 +14,7 @@ struct QuickStartOrderTests {
         let first = try #require(original.first)
         let last = try #require(original.last)
         let capture = store.settings
+        let other = CalculatorStore(defaults: defaults)
 
         #expect(store.moveQuickStart(cameraID: first, relativeTo: last, after: true))
         #expect(store.quickStartCameraIds == Array(original.dropFirst()) + [first])
@@ -24,6 +25,14 @@ struct QuickStartOrderTests {
         #expect(store.moveQuickStart(cameraID: first, relativeTo: currentFirst, after: false))
         #expect(store.quickStartCameraIds == original)
         #expect(CalculatorStore(defaults: defaults).quickStartCameraIds == original)
+        let added = try #require(store.quickStartCandidates.first).id
+        store.addQuickStart(cameraID: added)
+        #expect(other.quickStartCameraIds == original + [added])
+        other.moveQuickStarts(fromOffsets: IndexSet(integer: 0), toOffset: original.count)
+        #expect(store.quickStartCameraIds == Array(original.dropFirst()) + [first, added])
+        other.removeQuickStart(cameraID: added)
+        #expect(store.quickStartCameraIds == Array(original.dropFirst()) + [first])
+        #expect(CalculatorStore(defaults: defaults).quickStartCameraIds == store.quickStartCameraIds)
     }
 
     @Test("Insertion edges, keyboard alternatives and invalid targets preserve list integrity")

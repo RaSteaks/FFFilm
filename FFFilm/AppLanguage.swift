@@ -10,11 +10,13 @@ nonisolated enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var nativeName: String { self == .simplifiedChinese ? "简体中文" : "English" }
     var locale: Locale { Locale(identifier: rawValue) }
-    var bundle: Bundle {
-        guard let path = Bundle.main.path(forResource: rawValue, ofType: "lproj"),
-              let bundle = Bundle(path: path) else { return .main }
-        return bundle
-    }
+    // Localized resources are fixed for the process. Cache the bundles, not
+    // translated strings, so switching language still updates every scene.
+    private static let bundles = Dictionary(uniqueKeysWithValues: allCases.map { language in
+        let path = Bundle.main.path(forResource: language.rawValue, ofType: "lproj")
+        return (language, path.flatMap(Bundle.init(path:)) ?? .main)
+    })
+    var bundle: Bundle { Self.bundles[self] ?? .main }
 
     static func initial(defaults: UserDefaults = .standard,
                         preferredLanguages: [String] = Locale.preferredLanguages) -> Self {

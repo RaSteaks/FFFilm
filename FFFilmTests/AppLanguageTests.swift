@@ -40,12 +40,13 @@ struct AppLanguageTests {
         #expect(AppText.localized("settings.language") == "应用语言")
         #expect(AppText.resource(StorageUnit.decimal.title).contains("十进制"))
         #expect(AppText.imported(sensorFps: 48, projectFps: 24).contains("48"))
+        #expect(AppText.imported(sensorFps: 48, projectFps: nil) == "已导入相机帧率 48 fps")
         #expect(ShutterInputField.sensorFps.error(for: -1)?.contains("请输入") == true)
         preference.language = .english
         #expect(AppText.localized("settings.title") == "Settings")
         #expect(AppText.localized("settings.language") == "App language")
         #expect(AppText.resource(StorageUnit.decimal.title).contains("Decimal"))
-        // The compact confirmation still names both imported values.
+        #expect(AppText.imported(sensorFps: 48, projectFps: nil) == "Imported camera rate 48 fps")
         #expect(AppText.imported(sensorFps: 48, projectFps: 24) == "Imported: camera 48 fps · project 24 fps")
         #expect(ShutterInputField.sensorFps.error(for: -1)?.hasPrefix("Enter") == true)
     }

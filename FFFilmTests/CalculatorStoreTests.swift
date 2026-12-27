@@ -147,6 +147,17 @@ struct CalculatorStoreTests {
         #expect(!store.resetUndoAvailable)
         store.undoReset()
         #expect(store.settings.shootHours == 2)
+
+        store.resetActiveView()
+        let original = store.settings
+        store.editDuration("25")
+        #expect(store.durationDraftPending && !store.canShareRecording)
+        store.resetActiveView()
+        #expect(store.settings == original && store.durationDraft == nil && store.canShareRecording)
+        store.undoReset()
+        #expect(store.durationDraft == "25" && !store.canShareRecording)
+        store.applyConfiguration(original)
+        #expect(store.durationDraft == nil && store.canShareRecording)
     }
 
     @Test("Reset undo restores only the camera memory it replaced, preserving another window's edits")
@@ -166,6 +177,11 @@ struct CalculatorStoreTests {
         let second = CalculatorStore(defaults: defaults)
         second.selectCamera("venice2")
         second.selectSensorFps(60)
+        // VENICE 2 8.6K caps this format at 29.97. Only the accepted
+        // adjustment is a persisted edit that the other window must preserve.
+        #expect(second.settings.sensorFps == 29.97 && second.needsCadenceReview)
+        #expect(!second.canShareRecording)
+        second.confirmCadence()
         let otherWindowMemory = second.settings
         first.undoReset()
         #expect(first.settings == beforeReset)
@@ -215,14 +231,21 @@ struct CalculatorStoreTests {
         store.recordingTask = .runtime
         store.recordingRig = "B"
         store.addCurrentToSummary()
-        let card = try #require(store.summary.entries.first)
+        let card = try #require(store.summary.entries.first?.entry)
         #expect(card.rig == "B" && card.cardAllocation == true)
         #expect(store.summaryTotalGb == store.calculation.media.capacityGb)
         #expect(card.settings.shootHours == store.calculation.captureRuntimeHours)
         store.summary.edit(card.id, rig: "C", hours: 1)
-        #expect(other.summary.entries.first?.rig == "C" && store.summaryTotalGb == store.calculation.media.capacityGb)
+        #expect(other.summary.entries.first?.entry?.rig == "C" && store.summaryTotalGb == store.calculation.media.capacityGb)
+        let openDay = store.summary.activeDay
         store.summary.selectDay(firstDay)
         #expect(store.summary.entries.count == 3 && store.summary.activeDay.archivedUnit != nil)
+        let archivedTotal = store.summaryTotalGb
+        store.summary.refreshIfNeeded(returnToOpenDay: true)
+        #expect(store.summary.activeDay.id == openDay.id && store.summary.entries.first?.entry?.rig == "C")
+        #expect(store.summaryTotalGb == store.calculation.media.capacityGb)
+        store.summary.selectDay(firstDay)
+        #expect(store.summaryTotalGb == archivedTotal && store.summary.estimatedCount == 3)
         other.summary.renameDay("Second unit")
         other.addCurrentToSummary()
         #expect(store.summary.activeDay.id == firstDay.id)
@@ -231,10 +254,153 @@ struct CalculatorStoreTests {
         let archivedID = try #require(store.summary.entries.first?.id)
         store.removeSummaryEntry(id: archivedID)
         #expect(store.summary.entries.count == 3 && other.summary.entries.count == 2)
-        store.summary.refresh(returnToOpenDay: true)
+        // The open day changed in a different window while we read its predecessor.
+        store.summary.refreshIfNeeded(returnToOpenDay: true)
         #expect(store.summary.activeDay.project == "Second unit")
-        store.clearSummary()
+        #expect(store.summary.entries == other.summary.entries && store.summaryTotalGb == other.summaryTotalGb)
+        store.clearSummary(dayID: firstDay.id)
+        #expect(store.summary.entries.count == 2)
+        store.clearSummary(dayID: store.summary.activeDay.id)
         #expect(CalculatorStore(defaults: defaults).summary.entries.isEmpty)
+    }
+
+    @Test("Daily backup retains each allocation's copy count, proxy and reserve")
+    func dailyBackupHandoff() throws {
+        let suite = "FFFilm.DailyBackup.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
+        store.setShootHours(0)
+        store.proxyDraft = "18"
+        store.addCurrentToSummary()  // Two copies, each 20 GB with 10% free.
+        let plan = try #require(store.summary.entries.first)
+        store.recordingTask = .runtime
+        store.reservePercent = 0
+        store.backupCopies = 3
+        store.selectMedia("1tb")
+        store.addCurrentToSummary()  // Three 1 TB copies, no hidden capacity-page proxy.
+        let reopened = CalculatorStore(defaults: defaults)
+        let backup = try #require(reopened.summary.dailyBackup)
+        #expect(backup.firstGb == 1020 && backup.allGb == 3040)
+        #expect(reopened.readableSummary(storageUnit: .decimal).contains(DisplayFormat.compactStorage(3040)))
+        store.summary.edit(plan.id, rig: "A", hours: 1)
+        #expect(try #require(reopened.summary.dailyBackup).firstGb > 3000)
+        store.removeSummaryEntry(id: plan.id)
+        #expect(reopened.summary.dailyBackup?.allGb == 3000)
+
+        // Thirty 52.65 GB takes fit exactly. Repeated binary additions used
+        // to report a shortage even with the full 1,579.5 GB available.
+        store.summary.newDay(project: "ProRes", date: .now)
+        store.selectCamera("apple-prores")
+        store.recordingTask = .capacity
+        store.setShootHours(1)
+        store.proxyDraft = ""
+        store.backupCopies = 2
+        store.destinationFreeDraft = "1579.5"
+        for _ in 0..<30 { store.addCurrentToSummary() }
+        let budget = try #require(reopened.summary.dailyBackup)
+        #expect(store.summaryTotalGb == 1579.5 && reopened.summaryTotalGb == 1579.5)
+        #expect(budget.firstGb == 1579.5 && budget.allGb == 3159)
+        #expect(store.destinationWarning(requiredGb: budget.firstGb, unit: .decimal) == nil)
+        store.destinationFreeDraft = "1579.499999999" // One byte short.
+        #expect(store.destinationWarning(requiredGb: budget.firstGb, unit: .decimal) != nil)
+
+        // An indexed row may be missing or unreadable by this version. Keep
+        // both slots in order across writes without replacing the original bytes.
+        let ids = store.summary.entries.map(\.id)
+        let missingKey = "fffilm.recording-entry." + ids[0].uuidString
+        let corruptKey = "fffilm.recording-entry." + ids[1].uuidString
+        let original = try #require(defaults.data(forKey: missingKey))
+        let unreadable = Data("not-json".utf8)
+        defaults.removeObject(forKey: missingKey)
+        defaults.set(unreadable, forKey: corruptKey)
+        reopened.summary.refresh()
+        #expect(reopened.summary.entries.map(\.id) == ids)
+        #expect(reopened.summary.estimatedCount == 28 && reopened.summary.dailyBackup == nil)
+        let partial = reopened.readableSummary(storageUnit: .decimal)
+        #expect(partial.contains("28/30") && partial.contains(AppText.key("summary.unreadable")))
+        #expect(partial.contains(ids[1].uuidString) && partial.contains(AppText.key("summary.backupUnavailable")))
+        reopened.addCurrentToSummary()
+        #expect(defaults.data(forKey: corruptKey) == unreadable && defaults.data(forKey: missingKey) == nil)
+        #expect(store.summary.entries.prefix(30).map(\.id) == ids && store.summary.dailyBackup == nil)
+        defaults.set(original, forKey: missingKey)
+        store.summary.refresh()
+        #expect(store.summary.estimatedCount == 30 && store.summary.dailyBackup == nil)
+        store.removeSummaryEntry(id: ids[1])
+        #expect(reopened.summary.entries.count == 30 && reopened.summary.dailyBackup != nil)
+    }
+
+    @Test("Backup drafts never hand off the last valid number after invalid input")
+    func backupCapacityDrafts() throws {
+        let suite = "FFFilm.BackupDrafts.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
+        store.setShootHours(1)
+        store.proxyDraft = "241"
+        store.destinationFreeDraft = "2500"
+        // 2,009 GB of footage + 241 GB of proxies, keeping 10% free.
+        #expect(store.destinationRequiredGb == 2_500 && store.canShareRecording)
+        #expect(store.destinationWarning(requiredGb: 2_500, unit: .decimal) == nil)
+        store.destinationFreeDraft = "2499"
+        let warning = try #require(store.destinationWarning(requiredGb: 2_500, unit: .decimal))
+        #expect(warning.contains("1 GB"))
+        #expect(store.readableRecordingSummary(storageUnit: .decimal).contains(warning))
+        #expect(store.destinationWarning(requiredGb: 2_500, unit: .binary)?.contains("MiB") == true)
+        for invalid in ["241abc", "12.3.4", "12.", "-2", "nan", "1e309"] {
+            store.proxyDraft = invalid
+            #expect(store.destinationRequiredGb == nil && !store.canShareRecording)
+            store.addCurrentToSummary()
+        }
+        store.proxyDraft = "241"
+        store.destinationFreeDraft = "2499 GB"
+        store.addCurrentToSummary()
+        #expect(store.summary.entries.isEmpty && store.summaryAdditions == 0)
+        store.recordingTask = .runtime
+        store.addCurrentToSummary()
+        #expect(store.summary.entries.first?.entry?.backup?.proxyGb == 0)
+        store.recordingTask = .capacity
+        #expect(!store.canShareRecording && store.destinationFreeDraft == "2499 GB")
+        store.destinationFreeDraft = ""
+        store.proxyDraft = ""
+        #expect(store.canShareRecording && store.destinationFreeGb == nil)
+        store.addCurrentToSummary()
+        #expect(store.summary.entries.last?.entry?.backup?.proxyGb == 0)
+
+        // The input and its copied label stay in decimal GB, even when
+        // recorded footage and destination sizes are displayed in GiB.
+        store.setShootHours(0)
+        store.reservePercent = 0
+        store.proxyDraft = "0.04"
+        store.addCurrentToSummary()
+        let proxy = AppText.key("plan.proxy") + " " + DisplayFormat.number(0.04, decimals: 2)
+        #expect(store.destinationRequiredGb == 0.04)
+        #expect(store.readableRecordingSummary(storageUnit: .binary).contains(proxy))
+        store.proxyDraft = ""
+        #expect(store.readableSummary(storageUnit: .decimal).contains(proxy))
+    }
+
+    @Test("One full card uses its nominal capacity and preserves multi-day runtime on handoff")
+    func multiDayCardHandoff() throws {
+        let suite = "FFFilm.MultiDayCard.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
+        store.selectCamera("apple-prores")
+        store.selectMedia("16tb")
+        store.recordingTask = .runtime
+        // Full HD ProRes 422 at 24 fps is 117 Mb/s. 16 TB holds 1,094,017 whole seconds.
+        #expect(store.calculation.sensorMbps == 117)
+        #expect(DisplayFormat.hourlyRate(store.calculation.sensorGbPerHour, unit: .decimal) == DisplayFormat.number(52.65, decimals: 2))
+        #expect(DisplayFormat.cardRuntime(store.calculation.captureRuntimeHours) == "12d 15:53:37")
+        let required = try #require(store.destinationRequiredGb)
+        #expect(abs(required - 17_777.77777778) < 0.000001)
+        store.addCurrentToSummary()
+        let reopened = CalculatorStore(defaults: defaults)
+        let handoff = reopened.readableSummary(storageUnit: .decimal)
+        #expect(reopened.summaryTotalGb == 16_000)
+        #expect(reopened.summary.dailyBackup?.firstGb == required)
+        #expect(handoff.contains(AppText.key("summary.oneCard")) && handoff.contains("12d 15:53:37"))
     }
 
     @Test("Legacy ARRI configuration links migrate known IDs without repairing invalid formats")
@@ -264,12 +430,58 @@ struct CalculatorStoreTests {
         store.selectSensorFps(75)
         store.selectMedia("1tb")
         #expect(store.settings.sensorFps == 35 && store.needsCadenceReview && !store.canShareRecording)
+        #expect(store.requestedCaptureFps == 75)
+        store.selectMedia("2tb")
+        #expect(store.canShareRecording && store.settings.sensorFps == 75)
+        #expect(abs(store.calculation.captureRuntimeHours * 3_600 - 1075.2) < 0.001)
+        store.selectMedia("1tb")
+        #expect(store.requestedCaptureFps == 75 && !store.canShareRecording)
+        #expect(abs(store.calculation.captureRuntimeHours * 3_600 - 1152) < 0.001)
+        store.persistFormatSettings()
+        #expect(CalculatorStore(defaults: defaults).settings.sensorFps == 75)
+        store.resetActiveView()
+        store.undoReset()
+        #expect(store.requestedCaptureFps == 75)
+        store.addCurrentToSummary()
+        #expect(store.settings.sensorFps == 35 && store.needsCadenceReview && store.summary.entries.isEmpty)
         let proRes = try #require(store.catalog.cameras.first(where: { $0.isStandaloneProRes }))
         store.selectCamera(proRes.id)
         #expect(!store.needsCadenceReview)
         store.selectProjectFps(50)
         #expect(store.calculation.captureFps == 50 && store.canShareRecording)
         #expect(store.feedbackMessage == nil)
+        store.selectCamera("alexa35")
+        #expect(store.needsCadenceReview && store.settings.sensorFps == 35)
+        store.confirmCadence()
+        #expect(store.canShareRecording && CalculatorStore(defaults: defaults).settings.sensorFps == 35)
+        let capacity = store.calculation.dayTotalGb
+        store.selectMedia("2tb")
+        #expect(store.settings.sensorFps == 35 && !store.needsCadenceReview)
+        #expect(store.calculation.dayTotalGb == capacity)
+        #expect(store.configuration(from: try #require(URL(string: store.configurationText))) == store.settings)
+        store.selectSensorFps(75)
+        store.selectMedia("1tb")
+        store.selectSensorFps(25)
+        store.selectMedia("2tb")
+        #expect(store.canShareRecording && store.settings.sensorFps == 25)
+
+        // An unconfigured camera inherits the request even after a second
+        // tap on the same favorite. A saved format still wins on return.
+        store.selectSensorFps(75)
+        store.selectCamera("venice2")
+        #expect(store.requestedCaptureFps == 75 && store.settings.sensorFps == 29.97)
+        store.selectCamera("venice2")
+        #expect(store.requestedCaptureFps == 75 && !store.canShareRecording)
+        let remembered = CalculatorStore.rememberedSettings(cameraID: "venice2", base: .default,
+                                                             defaults: defaults, catalog: store.catalog)
+        #expect(remembered.sensorFps == 24)
+        store.selectCamera("alexa35-xtreme")
+        #expect(store.settings.sensorFps == 75 && store.canShareRecording)
+        store.selectSensorFps(50)
+        store.selectCamera("venice2")
+        #expect(store.requestedCaptureFps == 50)
+        store.selectCamera("alexa35")
+        #expect(store.requestedCaptureFps == 75 && store.settings.sensorFps == 35)
     }
 
     @Test("Legacy entries migrate by shooting date and retain unavailable original IDs")
@@ -281,14 +493,29 @@ struct CalculatorStoreTests {
         let yesterday = try #require(Calendar.current.date(byAdding: .day, value: -1, to: .now))
         var retired = CaptureSettings.default
         retired.cameraId = "retired-camera"
+        retired.modeId = "legacy-mode"
+        retired.resolutionId = "legacy-raster"
+        retired.codecId = "legacy-codec"
+        retired.shootHours = 1.5
+        var square = CaptureSettings.default
+        square.resolutionId = "a35-open-1x1"
+        square.shootHours = 1
+        let oldSquare = SummaryEntry(id: UUID(), settings: square, added: yesterday)
         let input = Legacy(entries: [
             SummaryEntry(id: UUID(), settings: .default, added: yesterday),
+            oldSquare,
             SummaryEntry(id: UUID(), settings: retired, added: yesterday),
-            SummaryEntry(id: UUID(), settings: retired, added: .now)
+            SummaryEntry(id: UUID(), settings: retired, added: .now, rig: "B-cam")
         ])
         defaults.set(try JSONEncoder().encode(input), forKey: RecordingSummary.key)
         let store = CalculatorStore(defaults: defaults)
         #expect(store.summary.entries.count == 1 && store.summary.entries[0].snapshot == nil)
+        let handoff = store.readableSummary(storageUnit: .decimal)
+        #expect(handoff.contains(AppText.key("summary.unavailable")))
+        #expect(!handoff.contains(DisplayFormat.compactStorage(0)))
+        for detail in ["B-cam", "retired-camera", "legacy-mode", "legacy-raster", "legacy-codec", "01:30:00"] {
+            #expect(handoff.contains(detail))
+        }
         let unavailable = RecordingEstimate.summaryAnswer(defaults: defaults, catalog: store.catalog)
         #expect(unavailable.contains(String(localized: "intent.summary.unavailable")))
         #expect(!unavailable.contains(DisplayFormat.compactStorage(0)))
@@ -298,9 +525,20 @@ struct CalculatorStoreTests {
         let partialAnswer = String(localized: "intent.summary.partial",
             defaultValue: "Estimates for \(1) of \(2) setups give a subtotal of \(subtotal).")
         #expect(partial.contains(partialAnswer))
+        #expect(store.readableSummary(storageUnit: .decimal).contains("1/2"))
+        #expect(store.summary.dailyBackup == nil)
         let archive = try #require(store.summary.days.first { $0.archivedUnit != nil })
         store.summary.selectDay(archive)
-        #expect(store.summary.entries.count == 2)
+        #expect(store.summary.entries.count == 3)
+        #expect(abs(try #require(store.summaryItems.last).calculation.dayTotalGb - 1304) < 0.001)
+        store.summary.refreshIfNeeded(returnToOpenDay: true)
+        #expect(store.summary.entries.count == 2 && store.summary.estimatedCount == 1)
+        store.summary.selectDay(archive)
+        #expect(store.summary.entries.count == 3 && store.summary.estimatedCount == 2)
+        // Older v2 installations have already persisted the alias without a snapshot.
+        defaults.set(try JSONEncoder().encode(oldSquare), forKey: "fffilm.recording-entry." + oldSquare.id.uuidString)
+        store.summary.refresh()
+        #expect(abs(try #require(store.summaryItems.last).calculation.dayTotalGb - 1304) < 0.001)
         #expect(store.summaryItems.first?.calculation.reconstructed == true)
         #expect(store.readableSummary(storageUnit: .decimal).contains("retired-camera"))
         #expect(CalculatorStore(defaults: defaults).summary.entries.count == 2)
@@ -345,8 +583,10 @@ struct CalculatorStoreTests {
         #expect(answer.contains(expected.codec.name))
         #expect(answer.contains("02:00:00"))
         #expect(answer.contains(DisplayFormat.compactStorage(expected.dayTotalGb)))
-        for hours in [0.0, 25] {
-            // Siri asks for a usable time instead of answering for none or more than a day.
+        let oneSecond = RecordingEstimate.storageAnswer(cameraID: target.id, hours: 1.0 / 3_600, defaults: defaults, catalog: store.catalog)
+        #expect(oneSecond.contains("00:00:01"))
+        for hours in [0.0, 0.5 / 3_600, 25] {
+            // Siri accepts a minimum of one second and a maximum of one day.
             let invalid = RecordingEstimate.storageAnswer(cameraID: target.id, hours: hours, defaults: defaults, catalog: store.catalog)
             #expect(!invalid.contains(target.name))
         }
@@ -379,9 +619,53 @@ struct CalculatorStoreTests {
         #expect(store.calculation.dayTotalGb == 0)
     }
 
+    @Test("Clock entry preserves the full card boundary and invalid drafts keep the last plan")
+    func recordingDurationDraft() throws {
+        let suite = "FFFilm.Duration.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
+        store.selectMedia("1tb")
+        store.editDuration("0：28：00")
+        #expect(store.durationDraftPending && !store.canShareRecording)
+        store.commitDurationDraft()
+        #expect(store.durationDraft == "00:28:00" && store.canShareRecording)
+        #expect(store.calculation.requiredCards == 1)
+        #expect(store.readableRecordingSummary(storageUnit: .decimal).contains("00:28:00"))
+        store.editDuration("00:28:01")
+        store.commitDurationDraft()
+        #expect(store.calculation.requiredCards == 2)
+        store.setShootHours(store.settings.shootHours + 0.25, preservingFormat: true)
+        #expect(store.durationDraft == "00:43:01" && store.canShareRecording)
+        store.setShootHours(store.settings.shootHours - 0.25, preservingFormat: true)
+        #expect(store.durationDraft == "00:28:01")
+        for invalid in ["", "1.", "1:30", "1:2:03", "01:60:00", "00:00:60", "24:00:00.001", "1:00:-1", "1:00: 1", "30", "1e1"] {
+            store.editDuration(invalid)
+            store.commitDurationDraft()
+            #expect(store.durationDraft == invalid && !store.canShareRecording)
+            #expect(store.settings.shootHours == 1_681.0 / 3_600)
+        }
+        store.editDuration("0.004")
+        store.commitDurationDraft()
+        #expect(store.settings.shootHours == 0.004 && store.canShareRecording)
+        #expect(store.readableRecordingSummary(storageUnit: .decimal).contains("00:00:14.4"))
+        store.editDuration("00:00:14.400")
+        store.commitDurationDraft()
+        #expect(store.durationDraft == "00:00:14.4" && store.canShareRecording)
+        store.editDuration("24:00:00")
+        store.commitDurationDraft()
+        #expect(store.settings.shootHours == 24 && store.canShareRecording)
+        store.editDuration("00:00:00")
+        store.commitDurationDraft()
+        #expect(store.calculation.requiredCards == 0 && store.canShareRecording)
+    }
+
     @Test("Planning tasks preserve inputs and copy only the active answer")
-    func independentRecordingTasks() {
-        let store = CalculatorStore()
+    func independentRecordingTasks() throws {
+        let suite = "FFFilm.Tasks.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
         store.setShootHours(3.5)
         store.selectMedia("1tb")
         let settings = store.settings
@@ -390,7 +674,7 @@ struct CalculatorStoreTests {
         store.recordingTask = .runtime
         #expect(store.settings == settings)
         let summary = store.readableRecordingSummary(storageUnit: .decimal)
-        #expect(summary.contains(DisplayFormat.duration(runtime)))
+        #expect(summary.contains(DisplayFormat.cardRuntime(runtime)))
         #expect(!summary.contains("03:30:00"))
         // Planned hours never affect available recording time; media never affects required storage.
         store.setShootHours(7)
@@ -400,6 +684,7 @@ struct CalculatorStoreTests {
         #expect(store.calculation.dayTotalGb == capacity * 2)
         let capacitySummary = store.readableRecordingSummary(storageUnit: .decimal)
         #expect(capacitySummary.contains("07:00:00"))
+        #expect(capacitySummary.contains("2 TB · " + AppText.cardChanges(7)))
         #expect(capacitySummary.contains("GB/h") && capacitySummary.contains("Mb/s") && capacitySummary.contains("fps"))
         #expect(store.readableRecordingSummary(storageUnit: .binary).contains("GiB/h"))
         #expect(!capacitySummary.contains("Media:"))

@@ -84,7 +84,14 @@ struct CalculatorEngine {
         if let reference = selectedResolution.references?[selectedCodec.id] {
             if let rates = reference.frameRates { return rates }
             let limit = reference.cardFps?[settings.mediaId] ?? reference.maximumFps
-            return Array(Set(catalog.frameRates.filter { $0 <= limit } + [limit])).sorted()
+            // Card speeds limit the same continuous recording range. Keep lower
+            // endpoints (e.g. 35 fps) selectable after moving to a faster card.
+            var rates = Set(catalog.frameRates.filter { $0 <= limit })
+            rates.insert(limit)
+            if let cardFps = reference.cardFps {
+                rates.formUnion(cardFps.values.filter { $0 <= limit })
+            }
+            return rates.sorted()
         }
         let cameraMaximum = selectedCamera.supportsSensorOverdrive == true && !settings.sensorOverdrive
             ? selectedCamera.maxSensorFpsWithoutOverdrive ?? selectedCamera.maxSensorFps ?? 60
@@ -286,8 +293,15 @@ struct CalculatorEngine {
                                                          target: exposure.angle, maximum: settings.maxAngle) else {
                     return ShutterCalculation(status: .numericalLimit)
                 }
-                // A complete positive integer number of light cycles is a model check, not a guarantee.
-                result.matchesLightCycles = cycles.rounded() >= 1 && shutterClose(cycles, cycles.rounded())
+                // A theoretical target and the achievable exposure can differ by a
+                // fraction of a cycle. Check both against the same light model.
+                func completeCycles(_ count: Double) -> Bool {
+                    count.rounded() >= 1 && shutterClose(count, count.rounded())
+                }
+                result.matchesLightCycles = completeCycles(cycles)
+                if let maximum = result.maximumExposure {
+                    result.maximumMatchesLightCycles = completeCycles(maximum.exposureSeconds * lightHz)
+                }
                 result.candidates = candidates
                 if candidates.isEmpty, settings.light == .displays {
                     result.compromise = displayCompromise(settings: settings, target: exposure.angle)

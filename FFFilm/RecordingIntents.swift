@@ -6,8 +6,9 @@ import Foundation
 enum RecordingEstimate {
     static func storageAnswer(cameraID: String, hours: Double, defaults: UserDefaults = .standard,
                               catalog: CatalogData = .bundled) -> String {
-        // Asking Siri about zero recording time has no useful answer, though the wheel allows it.
-        guard hours.isFinite, hours > 0, CaptureSettings.shootHoursRange.contains(hours) else {
+        // The spoken intent promises a minimum of one second. A zero plan
+        // remains useful in the interactive calculator before rolling.
+        guard hours >= 1.0 / 3_600, CaptureSettings.shootHoursRange.contains(hours) else {
             return String(localized: "intent.estimate.invalidDuration",
                           defaultValue: "Give a recording time from one second to 24 hours.",
                           comment: "Siri answer when the requested duration is outside the supported range.")
@@ -24,7 +25,7 @@ enum RecordingEstimate {
         let format = "\(result.camera.name) · \(result.mode.label) · \(result.resolution.label) · \(result.codec.name) · \(DisplayFormat.fps(result.captureFps)) fps"
         let duration = DisplayFormat.plannedDuration(settings.shootHours)
         let storage = DisplayFormat.compactStorage(result.dayTotalGb, unit: unit)
-        let rate = "\(DisplayFormat.number(unit.converted(decimalGB: result.sensorGbPerHour))) \(unit.symbol)/h"
+        let rate = "\(DisplayFormat.hourlyRate(result.sensorGbPerHour, unit: unit)) \(unit.symbol)/h"
         return String(localized: "intent.estimate.answer",
                       defaultValue: "\(format) for \(duration) needs about \(storage) (\(rate)).",
                       comment: "Siri answer: camera format, recording time, storage and hourly rate.")
@@ -39,7 +40,7 @@ enum RecordingEstimate {
                           comment: "Siri answer when no setups have been added to the summary.")
         }
         let day = summary.activeDay.title + " · "
-        let estimatedCount = entries.count(where: { $0.snapshot != nil })
+        let estimatedCount = summary.estimatedCount
         guard estimatedCount > 0 else {
             return day + String(localized: "intent.summary.unavailable",
                                 defaultValue: "Storage estimates are unavailable for this shooting day.")

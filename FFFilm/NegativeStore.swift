@@ -22,6 +22,7 @@ final class NegativeImageState {
     var positive: CGImage?
     // Only the canvas observes full-rate camera sources; controls observe workflow changes.
     var cameraImage: CIImage?
+    @ObservationIgnored var cameraSessionID: UUID?
     var loupe: CGImage?
 
     /// Memory pressure can cap a requested upgrade below the already displayed tier.
@@ -75,6 +76,7 @@ final class NegativeStore {
     private(set) var candidateBusy = false
     /// Belongs to the displayed source. A failed or cancelled replacement keeps its look.
     var filmLook = CameraFilmLook.neutral
+    let lookPreferences: FilmLookPreferences
     private(set) var isComparingOriginal = false
     /// Calibration determines inversion. Sampling and temporary comparison always show the input.
     var showsPositive: Bool { base != nil && !isComparingOriginal && !sampling && phase != .locking }
@@ -88,7 +90,7 @@ final class NegativeStore {
     var outputName = ""
     private func exportUpdates(for id: UUID) -> @Sendable (Double) -> Void {
         { [weak self] value in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self, self.revision == id, self.phase == .exporting,
                       value > self.exportProgress else { return }
                 self.exportProgress = value
@@ -122,10 +124,11 @@ final class NegativeStore {
     @ObservationIgnored private var beforeSamplingLive = false
 
     init(camera: any NegativeCameraCapture = NegativeCamera(), photoLibrary: (any NegativePhotoSaving)? = nil,
-         defaults: UserDefaults? = nil) {
+         defaults: UserDefaults? = nil, lookPreferences: FilmLookPreferences? = nil) {
         self.photoLibrary = photoLibrary ?? NegativePhotoLibrary()
         self.camera = camera
         self.defaults = defaults
+        self.lookPreferences = lookPreferences ?? .shared
         inputType = defaults?.string(forKey: Self.inputPreference).flatMap(FilmPreviewInput.init(rawValue:)) ?? .colorNegative
     }
 
@@ -136,6 +139,23 @@ final class NegativeStore {
         return inputType.exportContent(base: base)
     }
     var canExport: Bool { exportContent != nil }
+
+    // Comparison is transient. Snapshot the selected look and intensity before
+    // freezing the frame or awaiting a Photos permission dialog.
+    private var exportStyle: NegativeExportStyle {
+        let strength = lookPreferences[filmLook]
+        guard filmLook != .neutral, strength > 0 else { return .standard }
+        return .film(filmLook, strength: strength)
+    }
+
+    var exportsOriginal: Bool {
+        guard inputType == .slide else { return false }
+        if case .standard = exportStyle { return true }
+        return false
+    }
+
+    var hasSourceSignal: Bool { inputType == .slide && asset?.filePixels?.isSceneReferred == true }
+
     var canAdjustCamera: Bool { isCamera && live && busy == nil && !sampling && cameraConfiguration != nil }
 
     func setComparingOriginal(_ comparing: Bool) {
@@ -276,6 +296,7 @@ final class NegativeStore {
                         self.asset = frame.asset
                     }
                     self.imageState.original = frame.asset.preview
+                    self.imageState.cameraSessionID = generation
                     self.imageState.cameraImage = frame.asset.image
                     self.phase = nil
                     if frame.frozenForSampling { self.live = false; self.captureLocked = true; self.beginSampling() }
@@ -416,7 +437,15 @@ final class NegativeStore {
         let shouldResume = sampling && isCamera && beforeSamplingLive && !paused
         sampleTask?.cancel(); sampleRevision = UUID(); candidateBusy = false
         sampling = false; candidate = nil; sampleError = nil; imageState.loupe = nil
-        if shouldResume { live = true; camera.freeze(false) }
+        if shouldResume {
+            // The first sample locks AE/AWB before confirmation. Abandoning it
+            // releases those locks, while cancelling a resample keeps the old base.
+            if base == nil {
+                captureLocked = false
+                camera.setBase(nil)
+            }
+            live = true; camera.freeze(false)
+        }
     }
 
     func freeze() {
@@ -474,15 +503,17 @@ final class NegativeStore {
         camera.rotate(angle)
     }
 
-    func export(_ format: NegativeFormat) {
+    func export(_ format: NegativeFormat, originalSignal: Bool = false) {
         guard let content = exportContent else { return }
+        guard !originalSignal || (hasSourceSignal && format == .tiff) else { return }
+        let style: NegativeExportStyle = originalSignal ? .sourceSignal : exportStyle
         freeze()
         guard let asset else { return }
         let id = revision
         exportProgress = 0; phase = .exporting; error = nil
         operation = Task {
             do {
-                let url = try await renderer.export(asset, content: content, format: format, name: outputName, progress: exportUpdates(for: id))
+                let url = try await renderer.export(asset, content: content, format: format, name: outputName, style: style, progress: exportUpdates(for: id))
                 guard revision == id, !Task.isCancelled else { try? FileManager.default.removeItem(at: url); return }
                 share = NegativeShare(url: url)
             } catch { if revision == id && !Task.isCancelled { self.error = error.localizedDescription } }
@@ -493,6 +524,7 @@ final class NegativeStore {
     /// Save the committed positive or slide at source dimensions, regardless of comparison or zoom.
     func saveToPhotos() {
         guard let content = exportContent else { return }
+        let style = exportStyle
         freeze()
         guard let asset else { return }
         let id = revision
@@ -515,16 +547,18 @@ final class NegativeStore {
                 return
             }
             do {
-                let url = try await renderer.export(asset, content: content, format: .jpg, name: outputName, progress: exportUpdates(for: id))
+                let url = try await renderer.export(asset, content: content, format: .jpg, name: outputName, style: style, progress: exportUpdates(for: id))
                 defer { try? FileManager.default.removeItem(at: url) }
                 guard revision == id, !Task.isCancelled else { return }
                 // Once handed to Photos the transaction cannot be cancelled. Keep the
                 // busy state (also across backgrounding) until completion to prevent duplicates.
                 phase = .savingPhotos
                 try await photoLibrary.save(url)
-                switch content {
-                case .original: photoNotice = AppText.localized("negative.photos.originalSaved")
-                case .positive: photoNotice = AppText.localized("negative.photos.saved")
+                if case .original = content, case .standard = style {
+                    photoNotice = asset.filePixels?.isSceneReferred == true
+                        ? AppText.localized("negative.photos.sdrSaved") : AppText.localized("negative.photos.originalSaved")
+                } else {
+                    photoNotice = AppText.localized("negative.photos.saved")
                 }
             } catch {
                 if revision == id && !Task.isCancelled {
@@ -536,6 +570,7 @@ final class NegativeStore {
 
     func cancelWork() {
         guard phase != .savingPhotos else { return }
+        let discardLock = phase == .locking && base == nil
         if phase == .cameraStarting {
             cameraRevision = UUID(); camera.stop()
             paused = isCamera || asset == nil
@@ -545,6 +580,8 @@ final class NegativeStore {
         displayTask?.cancel()
         revision = UUID(); phase = nil
         if isCamera { freeze() }
+        // Cancel the pending lock on the capture queue before releasing AE/AWB.
+        if discardLock { camera.setBase(nil) }
     }
     func suspend() {
         setComparingOriginal(false)

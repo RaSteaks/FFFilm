@@ -1,6 +1,7 @@
 #if os(macOS)
 import Testing
 import Foundation
+import Observation
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
@@ -40,6 +41,47 @@ struct FilmFormatTests {
         }
     }
 
+    @Test func cachedAnalysisRequiresMatchingPhysicalDimensions() async throws {
+        // Identical preview pixels, but the second TIFF describes a wider film.
+        let small = try scan(width: 960, height: 680, dpiX: 680, dpiY: 680)
+        let large = try scan(width: 960, height: 680, dpiX: 320, dpiY: 320)
+        defer {
+            try? FileManager.default.removeItem(at: small)
+            try? FileManager.default.removeItem(at: large)
+        }
+        let renderer = FilmRenderer()
+        let first = try await renderer.load(small, inputSpace: "sRGB")
+        await renderer.close(keepingAnalysis: true)
+        let second = try await renderer.load(large, inputSpace: "sRGB")
+        #expect(first.layout.format == .film135 && second.layout.format == .film120)
+        await renderer.close()
+    }
+
+    @Test @MainActor func queuedSelectionOpensFirstWithoutReorderingTheBatch() async throws {
+        let urls = try (1...3).map { _ in try scan(width: 240, height: 120, dpiX: 300, dpiY: 300) }
+        defer { for url in urls { try? FileManager.default.removeItem(at: url) } }
+        let batch = FilmBatchStore()
+        defer { batch.closeSources() }
+        batch.autoDetect = false
+        try #require(batch.appendScans(urls))
+        let order = batch.items.map(\.id)
+        let selected = try #require(batch.items.last)
+        // Select before yielding to the worker. Observe its first completion
+        // directly so this test doesn't depend on the TIFF decoding speed.
+        batch.select(selected)
+        try await confirmation("Selected scan finishes first") { completed in
+            withObservationTracking { _ = batch.completed } onChange: {
+                MainActor.assumeIsolated {
+                    if batch.items.filter(\.initialized).map(\.id) == [selected.id] { completed() }
+                }
+            }
+            for _ in 0..<500 where batch.busy { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(!batch.busy && batch.completed == 3)
+        #expect(batch.items.map(\.id) == order && batch.activeID == selected.id)
+        #expect(batch.items.allSatisfy { $0.initialized && !$0.queued })
+    }
+
     @Test func pairedPeriodicSprocketsIdentify135WithoutDPI() {
         for horizontal in [false, true] {
             let width = horizontal ? 1200 : 300, height = horizontal ? 300 : 1200
@@ -48,6 +90,9 @@ struct FilmFormatTests {
                 pixels: pixels, previewWidth: width, previewHeight: height, frames: [])
             #expect(layout.format == .film135 && layout.horizontal == horizontal)
             #expect(abs(layout.crossSize - 24.0 / 35) < 0.000001)
+            let periods = FilmScanAnalysis.preferredPitches(layout: layout, override: nil, length: 1200, cross: 300)
+            #expect(periods == [160, 320])
+            #expect(FilmScanAnalysis.preferredPitches(layout: layout, override: .largeFormat, length: 1200, cross: 300).isEmpty)
             // One row of repeating scene detail is insufficient; both film edges must match.
             let singleEdge = sprocketPixels(width: width, height: height, horizontal: horizontal, bothEdges: false)
             #expect(!FilmScanAnalysis.hasSprockets(singleEdge, width: width, height: height, horizontal: horizontal))
@@ -74,7 +119,25 @@ struct FilmFormatTests {
         store.loadSource(url, restoring: nil)
         try await waitForImport(store)
         let initial = store.project
-        store.selection = Set([try #require(store.selected)])
+        let manual = FilmRect(x: 0.1, y: 0.05, width: 0.8, height: 0.2)
+        store.drawFrame(manual)
+        #expect(store.project.frames.map(\.crop) == [manual])
+        #expect(store.frame?.name == "01")
+        store.undo()
+        #expect(store.project == initial)
+        let whole = try #require(store.frame)
+        store.setFrameChecked(whole.id, checked: true)
+        store.addFrame()
+        let slice = try #require(store.frame)
+        #expect(store.project.frames == [whole, slice] && slice.name == "02")
+        #expect(slice.crop.y == 0 && abs(slice.crop.height - 0.25) < 0.000001)
+        #expect(store.selection == [whole.id])
+        store.undo()
+        #expect(store.project == initial && store.selection == [whole.id])
+        store.redo()
+        #expect(store.project.frames == [whole, slice] && store.selection == [whole.id])
+        store.undo()
+        store.setFrameChecked(whole.id, checked: false)
         store.addFrame()
         #expect(store.project.frames.count == 1 && store.frame?.name == "01")
         #expect(store.selection.isEmpty)

@@ -12,7 +12,7 @@ struct NegativePreviewView: View {
     @State private var cameraImmersive = true
     @State private var showsCameraSettings = false
     @State private var showsLookOptions = false
-    private let lookPreferences = FilmLookPreferences.shared
+    private var lookPreferences: FilmLookPreferences { store.lookPreferences }
     @ScaledMetric(relativeTo: .subheadline) private var filmRowHeight: CGFloat = 40
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -125,7 +125,10 @@ struct NegativePreviewView: View {
             #if targetEnvironment(simulator)
             if ProcessInfo.processInfo.environment["NEGATIVE_UI_CAMERA"] == "1" { store.startCamera(); return }
             #endif
-            if let path = ProcessInfo.processInfo.environment["NEGATIVE_UI_FIXTURE"], store.asset == nil {
+            // An iPad document handoff can open another scene in the same
+            // test process. Its incoming URL takes precedence over the fixture.
+            if let path = ProcessInfo.processInfo.environment["NEGATIVE_UI_FIXTURE"],
+               store.asset == nil, store.externalOpenID == nil {
                 store.loadFile(URL(fileURLWithPath: path))
             }
         }
@@ -148,7 +151,10 @@ struct NegativePreviewView: View {
                                 if offersComparison { compareOriginalButton.padding(8) }
                             }
                         if let asset = store.asset {
-                            if let name = asset.sourceName { Text(name).font(.callout).textSelection(.enabled) }
+                            if let name = asset.sourceName {
+                                Text(name).font(.callout).textSelection(.enabled)
+                                    .accessibilityIdentifier("negative-source-name")
+                            }
                             Text("\(asset.width) × \(asset.height)")
                                 .font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
                                 .accessibilityIdentifier("negative-dimensions")
@@ -263,8 +269,8 @@ struct NegativePreviewView: View {
                                     }
                                     RulerDial(values: CameraFilmLook.allCases, selection: store.filmLook,
                                               spacing: min(filmRowHeight, availableHeight / 6),
-                                              identifier: "negative-film-look", accessibilityLabel: Text("negative.look.previewOnly"),
-                                              label: { AppText.key($0.rawValue) }, accessibilityValue: { AppText.key($0.rawValue) },
+                                              identifier: "negative-film-look", accessibilityLabel: Text("negative.look.selection"),
+                                              label: { $0.displayName }, accessibilityValue: { $0.displayName },
                                               isNotch: { $0 == .neutral }, face: .verticalWheel, onSelect: selectLook)
                                         .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 280 : 196)
                                 }
@@ -357,7 +363,7 @@ struct NegativePreviewView: View {
             Label("negative.look.options", systemImage: "camera.filters")
                 .frame(minWidth: 44, minHeight: 44)
         }
-        .accessibilityValue(Text(LocalizedStringKey(store.filmLook.rawValue)))
+        .accessibilityValue(Text(verbatim: store.filmLook.displayName))
         .accessibilityIdentifier("negative-look-options")
         .disabled(store.busy != nil || store.sampling)
     }
@@ -366,9 +372,9 @@ struct NegativePreviewView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("negative.look.previewOnly", selection: Binding(get: { store.filmLook }, set: selectLook)) {
+                    Picker("negative.look.selection", selection: Binding(get: { store.filmLook }, set: selectLook)) {
                         ForEach(CameraFilmLook.allCases, id: \.self) { look in
-                            Text(LocalizedStringKey(look.rawValue)).tag(look)
+                            Text(verbatim: look.displayName).tag(look)
                         }
                     }
                     .pickerStyle(.menu)
@@ -495,22 +501,32 @@ struct NegativePreviewView: View {
     }
 
     private var exportMenu: some View {
-        Menu {
-            Button(store.inputType == .slide ? "negative.photos.saveOriginal" : "negative.photos.save",
+        let standardSDR = store.hasSourceSignal && store.exportsOriginal
+        let saveTitle: LocalizedStringKey = store.exportsOriginal ? "negative.photos.saveOriginal" : "negative.photos.save"
+        let exportTitle: LocalizedStringKey = store.exportsOriginal ? "negative.exportOriginal" : "negative.export"
+        return Menu {
+            Button(standardSDR ? "negative.photos.saveSDR" : saveTitle,
                    systemImage: "square.and.arrow.down") { store.saveToPhotos() }
                 .accessibilityIdentifier("negative-save-photos")
+            if store.hasSourceSignal {
+                Button("negative.exportSignal", systemImage: "doc") {
+                    store.export(.tiff, originalSignal: true)
+                }
+                .accessibilityIdentifier("negative-export-signal")
+            }
             Divider()
             ForEach(NegativeFormat.allCases) { format in
                 Button {
                     store.export(format)
                 } label: {
                     let bytes = Double(store.asset?.width ?? 0) * Double(store.asset?.height ?? 0) * (format == .jpg ? 8 : 16) + 67_108_864
-                    Text("\(format.title) · \(AppText.key("negative.scratch")) ≈ \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
+                    let title = standardSDR ? "\(format.title) · SDR" : format.title
+                    Text("\(title) · \(AppText.key("negative.scratch")) ≈ \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
                 }
                     .accessibilityIdentifier("negative-export-\(format.rawValue)")
             }
         } label: {
-            Label(store.inputType == .slide ? "negative.exportOriginal" : "negative.export",
+            Label(standardSDR ? "negative.exportSDR" : exportTitle,
                   systemImage: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
         }
         .disabled(!store.canExport)
@@ -636,10 +652,13 @@ private struct NegativeImagePanel: View {
             if store.imageState.cameraImage != nil || store.displayed != nil {
                 // Camera pixels go straight to Metal; file bitmaps keep their existing tier cache.
                 NegativeCanvas(image: store.displayed, cameraImage: store.imageState.cameraImage,
+                               cameraSessionID: store.imageState.cameraSessionID, live: store.live,
                                base: !store.sampling && store.phase != .locking && store.showsPositive ? store.base : nil,
                                fillsViewport: fillsViewport, look: look, strength: strength,
                                monochrome: store.inputType == .monochromeNegative,
+                               sceneReferred: !store.showsPositive && store.asset?.filePixels?.isSceneReferred == true,
                                sourceURL: store.asset?.fileURL,
+                               sourceAspect: store.asset.map { CGFloat($0.width) / CGFloat($0.height) },
                                sampling: store.sampling || store.focusPoint != nil,
                                point: store.sampling || store.phase == .locking ? store.point : store.focusPoint ?? CGPoint(x: 0.5, y: 0.5),
                                displayNeed: { store.displayNeeds($0) }, failed: { store.displayFailed() }) { point in
@@ -676,12 +695,16 @@ private struct NegativeShareSheet: UIViewControllerRepresentable {
 private struct NegativeCanvas: UIViewRepresentable {
     let image: CGImage?
     let cameraImage: CIImage?
+    let cameraSessionID: UUID?
+    let live: Bool
     let base: NegativeBase?
     let fillsViewport: Bool
     let look: CameraFilmLook
     let strength: Double
     let monochrome: Bool
+    let sceneReferred: Bool
     let sourceURL: URL?
+    let sourceAspect: CGFloat?
     let sampling: Bool
     let point: CGPoint
     var displayNeed: ((CGFloat) -> Void)? = nil
@@ -695,10 +718,13 @@ private struct NegativeCanvas: UIViewRepresentable {
         view.displayNeed = displayNeed
         view.fillsViewport = fillsViewport
         if let cameraImage {
-            view.setCameraImage(cameraImage, base: base, look: look, strength: strength, monochrome: monochrome,
+            view.setCameraImage(cameraImage, sessionID: cameraSessionID, base: base, look: look,
+                                strength: strength, monochrome: monochrome, live: live,
                                 sampling: sampling, point: point, failed: failed)
         } else if let image {
-            view.setImage(image, sourceURL: sourceURL, look: look, strength: strength, sampling: sampling, point: point, failed: failed)
+            view.setImage(image, sourceURL: sourceURL, sourceAspect: sourceAspect, look: look,
+                          strength: strength, sceneReferred: sceneReferred,
+                          sampling: sampling, point: point, failed: failed)
         }
     }
 }
@@ -720,9 +746,12 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     private var pendingViewport: (zoom: CGFloat, center: CGPoint)?
     private var lastViewport: (zoom: CGFloat, center: CGPoint)?
     private var arranging = false
+    // File comparison releases the styled surface and its image. Keep the command
+    // queue and CIContext warm for the return to simulation within this canvas.
+    private var metalRenderer: NegativeMetalRenderer?
     private var metalView: NegativeMetalView?
     private weak var previousImage: CGImage?
-    private var fileTexture: CIImage?
+    private var filePreview: FileFilmPreview?
     var fillsViewport = false {
         didSet {
             guard fillsViewport != oldValue else { return }
@@ -764,41 +793,49 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
             UIAccessibilityCustomAction(name: AppText.localized("negative.resetZoom"), target: self, selector: #selector(resetZoom))
         ]
     }
-    func setImage(_ image: CGImage, sourceURL: URL?, look: CameraFilmLook = .neutral, strength: Double = 1,
+    func setImage(_ image: CGImage, sourceURL: URL?, sourceAspect: CGFloat? = nil,
+                  look: CameraFilmLook = .neutral, strength: Double = 1, sceneReferred: Bool = false,
                   sampling: Bool, point: CGPoint, failed: (() -> Void)? = nil) {
-        if look == .neutral || strength == 0 {
-            metalView?.failed = nil; metalView?.removeFromSuperview(); metalView = nil; fileTexture = nil
+        // A tagged TIFF still needs its SDR output transform at zero strength.
+        if !sceneReferred && (look == .neutral || strength == 0) {
+            metalView?.failed = nil; metalView?.removeFromSuperview(); metalView = nil; filePreview = nil
             if previousImage !== image || imageView.image == nil { imageView.image = UIImage(cgImage: image) }
         } else {
             // File tiers already contain the selected original or calibrated positive.
             // Wrap this tier once and apply only the creative look as its strength changes.
-            if previousImage !== image || fileTexture == nil { fileTexture = CIImage(cgImage: image) }
-            if let fileTexture {
-                showOnMetal(fileTexture, base: nil, look: look, strength: strength, monochrome: false, failed: failed)
+            let aspect = sourceAspect ?? CGFloat(image.width) / CGFloat(image.height)
+            if previousImage !== image || filePreview?.sceneReferred != sceneReferred || filePreview?.sourceAspect != aspect {
+                filePreview = FileFilmPreview(image: image, sceneReferred: sceneReferred, sourceAspect: aspect)
+            }
+            if let filePreview {
+                showOnMetal(.file(filePreview), base: nil, look: look, strength: strength, monochrome: false, live: false, failed: failed)
             }
         }
         previousImage = image
         setSource(size: CGSize(width: image.width, height: image.height), sourceURL: sourceURL, sampling: sampling, point: point)
         updateCameraResolution()
     }
-    func setCameraImage(_ image: CIImage, base: NegativeBase?, look: CameraFilmLook, strength: Double = 1, monochrome: Bool = false,
-                        sampling: Bool, point: CGPoint, failed: @escaping () -> Void) {
-        fileTexture = nil; previousImage = nil
-        showOnMetal(image, base: base, look: look, strength: strength, monochrome: monochrome, failed: failed)
+    func setCameraImage(_ image: CIImage, sessionID: UUID? = nil, base: NegativeBase?, look: CameraFilmLook,
+                        strength: Double = 1, monochrome: Bool = false,
+                        live: Bool = false, sampling: Bool, point: CGPoint, failed: @escaping () -> Void) {
+        filePreview = nil; previousImage = nil
+        showOnMetal(.frame(image, sessionID: sessionID), base: base, look: look, strength: strength,
+                    monochrome: monochrome, live: live, failed: failed)
         setSource(size: image.extent.size, sourceURL: nil, sampling: sampling, point: point)
         updateCameraResolution()
     }
-    private func showOnMetal(_ image: CIImage, base: NegativeBase?, look: CameraFilmLook, strength: Double,
-                             monochrome: Bool, failed: (() -> Void)?) {
+    private func showOnMetal(_ input: NegativeMetalRenderer.Input, base: NegativeBase?, look: CameraFilmLook, strength: Double,
+                             monochrome: Bool, live: Bool, failed: (() -> Void)?) {
         if metalView == nil {
-            let surface = NegativeMetalView()
+            if metalRenderer == nil { metalRenderer = NegativeMetalRenderer() }
+            let surface = NegativeMetalView(worker: metalRenderer)
             // Insert below the source-coordinate reticle layers.
             imageView.insertSubview(surface, at: 0)
             metalView = surface
             imageView.image = nil
         }
         metalView?.failed = failed
-        metalView?.show(image, base: base, look: look, strength: strength, monochrome: monochrome)
+        metalView?.show(input, base: base, look: look, strength: strength, monochrome: monochrome, live: live)
     }
     private func setSource(size: CGSize, sourceURL: URL?, sampling: Bool, point: CGPoint) {
         let sourceChanged = self.sourceURL != sourceURL
@@ -847,7 +884,7 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     }
     private func updateCameraResolution() {
         guard let metalView else { return }
-        metalView.frame = imageView.bounds
+        if metalView.frame != imageView.bounds { metalView.frame = imageView.bounds }
         metalView.updateResolution(zoom: zoomScale, displayScale: traitCollection.displayScale)
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

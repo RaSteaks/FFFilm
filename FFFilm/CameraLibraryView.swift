@@ -91,7 +91,13 @@ struct CameraLibraryView: View {
         }
         // Refresh the native title when the app language changes.
         .navigationTitle(AppText.localized("nav.cameras"))
+        #if os(iOS)
+        // A split-view sidebar can omit automatic search placement entirely.
+        .searchable(text: $query, placement: split ? .navigationBarDrawer(displayMode: .always) : .automatic,
+                    prompt: Text("camera.search"))
+        #else
         .searchable(text: $query, prompt: Text("camera.search"))
+        #endif
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("nav.done") { dismiss() }

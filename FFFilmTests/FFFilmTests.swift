@@ -45,6 +45,18 @@ struct FFFilmTests {
             settings.shootHours = Double(seconds) / 3_600
             #expect(engine.calculate(settings: settings).requiredCards == cards)
         }
+        // At 25 fps a 2 TB card holds 3,225.6 seconds. The displayed
+        // whole-second runtime must itself fit when copied into a plan.
+        settings.mediaId = "2tb"
+        settings.sensorFps = 25
+        let runtime = engine.calculate(settings: settings).captureRuntimeHours
+        #expect(abs(runtime * 3_600 - 3_225.6) < 0.000001)
+        #expect(DisplayFormat.cardRuntime(runtime) == "00:53:45")
+        settings.shootHours = 3_225.0 / 3_600
+        #expect(engine.calculate(settings: settings).requiredCards == 1)
+        settings.shootHours = 3_226.0 / 3_600
+        #expect(engine.calculate(settings: settings).requiredCards == 2)
+        #expect(DisplayFormat.cardRuntime(28.0 / 60) == "00:28:00")
     }
 
     @Test("V-RAPTOR XL dedicated 4K recording offers standard ProRes 422")

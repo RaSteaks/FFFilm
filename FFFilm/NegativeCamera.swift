@@ -27,7 +27,7 @@ nonisolated protocol NegativeCameraCapture: Sendable {
 /// Only immutable frame snapshots are delivered to the main actor.
 nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "FFFilm.negative.camera", qos: .userInitiated)
-    private let session = AVCaptureSession()
+    private var captureSession: AVCaptureSession?
     // A failed/interrupted session can stop before its notification reaches our queue.
     private var captureRequested = false
     // Copy native planes into a bounded pool; never retain AVCapture's scarce buffers.
@@ -63,8 +63,12 @@ nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptu
     private var copySeconds: Double = 0
     #endif
 
-    override init() {
-        super.init()
+    // Construct AVFoundation objects only on the capture queue, after access
+    // is granted. Opening a file or leaving the tab must not start a session.
+    private func sessionForCapture() -> AVCaptureSession {
+        if let captureSession { return captureSession }
+        let session = AVCaptureSession()
+        captureSession = session
         for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: session, queue: nil) { [weak self] _ in
                 self?.queue.async { [weak self] in
@@ -82,13 +86,13 @@ nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptu
                 } else { self.updateCaptureCadence() }
             }
         })
+        return session
     }
     deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         // Teardown must not bypass the queue's confinement; capture the session because
         // self is already being destroyed by the time the asynchronous stop runs.
-        let session = session
-        queue.async { session.stopRunning() }
+        if let session = captureSession { queue.async { session.stopRunning() } }
     }
 
     func requestAccess() async -> Bool {
@@ -105,8 +109,9 @@ nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptu
             captureRequested = true
             do {
                 // Stop before changing inputs/formats so old frames cannot enter the new calibration.
+                let session = sessionForCapture()
                 session.stopRunning()
-                let configuration = try configure(settings)
+                let configuration = try configure(settings, session: session)
                 guard let device else { throw NegativeFailure(key: "negative.error.camera") }
                 try device.lockForConfiguration()
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
@@ -143,7 +148,7 @@ nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptu
         }
     }
 
-    private func configure(_ requested: NegativeCameraSettings) throws -> NegativeCameraConfiguration {
+    private func configure(_ requested: NegativeCameraSettings, session: AVCaptureSession) throws -> NegativeCameraConfiguration {
         let physical = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera], mediaType: .video, position: .back).devices
         let virtual = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInDualWideCamera, .builtInTripleCamera], mediaType: .video, position: .back).devices
         // Fixed-focus ultra-wide hardware cannot provide automatic macro capture.
@@ -305,7 +310,7 @@ nonisolated final class NegativeCamera: NSObject, NegativeCameraCapture, AVCaptu
     private func stopOnQueue() {
         captureRequested = false
         frozen = true; locking = false; waitingForLockedFrame = false; awaitingLockCompletion = false; lockGeneration = UUID()
-        session.stopRunning()
+        captureSession?.stopRunning()
         framePool.flush()
     }
 

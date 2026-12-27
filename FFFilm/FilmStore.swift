@@ -49,7 +49,9 @@ final class FilmStore {
     @ObservationIgnored weak var workspace: FilmBatchStore?
     @ObservationIgnored private(set) var importTask: Task<Void, Never>?
     @ObservationIgnored private var suspensionTask: Task<Void, Never>?
-    var selected: UUID?
+    var selected: UUID? {
+        didSet { if selected != oldValue { reviewTarget = nil } }
+    }
     var selection: Set<UUID> = []
     var image: CGImage?
     var overview: CGImage?
@@ -69,10 +71,15 @@ final class FilmStore {
     var exporting: Bool { exportController.isRunning || workspace?.isExporting(self) == true }
     let exportController: FilmExportController
     var detecting = false
-    // Legacy documents contain final crops only. On first detection match those geometries
-    // conservatively, preserving manual edits instead of inserting duplicates at the same slot.
-    private var legacyDetectionIDs: Set<UUID> = []
     private(set) var detectionOptions = FilmDetectionOptions()
+    private var calibrationFrameID: UUID?
+    struct ReviewTarget: Equatable {
+        let frameID: UUID
+        // A frame can have a weak base or spacing estimate even with four clear edges.
+        let edge: FilmCropEdge?
+    }
+    private(set) var reviewTarget: ReviewTarget?
+    private(set) var reviewRevision = 0
     var presentingSheet = false
     var sourceGeneration = 0
     var progress = ""
@@ -151,7 +158,7 @@ final class FilmStore {
     func select(_ id: UUID) {
         guard !busy, !hasPresentedSheet else { return }
         if selected != id && !showStrip { displayLongSide = nil }
-        selected = id; refresh()
+        selected = id; refresh(debounce: .zero)
     }
 
     func zoomIn() { if canZoom { zoom = FilmZoom.stepped(zoom, direction: 1) } }
@@ -342,8 +349,9 @@ final class FilmStore {
             defer { if importAccess { url.stopAccessingSecurityScopedResource() } }
             do {
                 var next = restoring ?? FilmProject()
-                let probe = try await renderer.probe(url)
-                if !probe.hasProfile && restoring == nil {
+                // Batch imports already probed for a missing profile. A saved
+                // project carries its assignment, which load validates below.
+                if restoring == nil, try await !renderer.probe(url).hasProfile {
                     let alert = NSAlert()
                     alert.messageText = filmText("扫描文件没有嵌入色彩配置", "Scan has no embedded color profile")
                     alert.informativeText = filmText("请选择扫描软件实际输出的配置，或导入匹配的扫描仪 RGB ICC。仅知道扫描是线性数据，不足以选择 Linear sRGB。", "Choose the scanner software's actual output profile, or load a matching scanner RGB ICC. Linear data alone does not imply Linear sRGB.")
@@ -412,7 +420,7 @@ final class FilmStore {
                     frame.detection.map { (frame.id, $0) }
                 })
                 automaticSource = await renderer.sourceIdentifier
-                legacyDetectionIDs = restoring != nil && !next.hasPlaceholderFrame ? Set(next.frames.filter { $0.detection == nil }.map(\.id)) : []
+                calibrationFrameID = nil; reviewTarget = nil
                 detectionOptions = FilmDetectionOptions()
                 if restoring == nil { projectURL = nil }
                 undoStack.removeAll(); redoStack.removeAll(); selection.removeAll()
@@ -443,24 +451,29 @@ final class FilmStore {
         await detectionTask?.value
     }
 
-    /// Keep lightweight document state and overview while evicting full-resolution pixels.
+    /// The batch's one small, retained editor already owns the rendered overview.
+    /// Delay thumbnail creation until it actually leaves the memory budget.
     private var rendererRetained = false
     func evictRetainedSource() async {
         guard rendererRetained else { return }
         rendererRetained = false
-        await renderer.close()
+        await releaseSource()
     }
 
     func suspendSource(retainingRenderer: Bool = false) async {
         guard !busy, !sourceSuspended, !exportController.isRunning else { return }
         sourceSuspended = true
         renderTask?.cancel(); renderRevision += 1
+        rendererRetained = retainingRenderer
+        if !retainingRenderer { await releaseSource() }
+    }
+
+    private func releaseSource() async {
         let task = Task {
             // Inactive scans need only a list thumbnail, not an 1800px bitmap per scan.
             overview = try? await renderer.thumbnail(frame: FilmFrame(name: ""))
             image = overview; displayedProject = nil; displayedLimit = 0
-            rendererRetained = retainingRenderer
-            if !retainingRenderer { await renderer.close() }
+            await renderer.close(keepingAnalysis: true)
         }
         suspensionTask = task
         await task.value
@@ -473,17 +486,17 @@ final class FilmStore {
         guard sourceSuspended, !busy else { return }
         if rendererRetained {
             rendererRetained = false; sourceSuspended = false
-            overview = try? await renderer.render(project: FilmProject(), frame: nil)
-            image = showStrip ? overview : nil
-            refresh()
+            refresh(debounce: .zero)
             return
         }
         busy = true
-        defer { busy = false; refresh() }
+        // Navigation has a settled target already. Only continuous edits need debounce.
+        defer { busy = false; refresh(debounce: .zero) }
         do {
-            let decoded = try await renderer.load(project.resolvedSourceURL, inputSpace: project.inputSpace, inputProfile: project.inputProfile)
+            let url = project.resolvedSourceURL
+            let decoded = try await renderer.load(url, inputSpace: project.inputSpace, inputProfile: project.inputProfile)
             if let expected = project.sourceIdentity,
-               try await renderer.identity(project.resolvedSourceURL, width: decoded.width, height: decoded.height) != expected {
+               try await renderer.identity(url, width: decoded.width, height: decoded.height) != expected {
                 throw FilmFailure(message: filmText("原始扫描已改变，请核对源文件。", "Original scan changed. Check the source file."))
             }
             info = decoded
@@ -495,31 +508,93 @@ final class FilmStore {
             sourceSuspended = false; error = nil
             exportController.resetSource(project: project, size: CGSize(width: decoded.width, height: decoded.height),
                                          identifier: await renderer.sourceIdentifier)
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            await renderer.close()
+            self.error = error.localizedDescription
+        }
     }
 
     func detect() { runDetection(.automatic) }
     func sampleFilmBase(at point: CGPoint) { runDetection(.sample(point)) }
     func clearFilmBase() { runDetection(.clearBase) }
     func calibrateCurrentFrame() {
-        guard let frame else { return }
-        runDetection(.calibrate(frame.crop, frame.rotation))
+        guard let frame, !project.hasPlaceholderFrame else { return }
+        runDetection(.calibrate(frame.id))
     }
+    func clearCalibration() { runDetection(.calibrate(nil)) }
     func cancelDetection() { detectionTask?.cancel() }
 
+    /// Whole-frame scores describe only the original detected geometry.
+    func currentConfidence(for frame: FilmFrame) -> FilmDetectionConfidence? {
+        guard let candidate = frame.detection, candidate.crop == frame.crop, frame.rotation == 0 else { return nil }
+        return candidate.confidence
+    }
+
     func unresolvedEdges(for frame: FilmFrame) -> [FilmCropEdge] {
-        guard let candidate = automaticFrames[frame.id], candidate.crop == frame.crop, frame.rotation == 0 else { return [] }
-        return FilmCropEdge.allCases.filter { candidate.edges[$0] != .reliable }
+        guard let candidate = frame.detection, frame.rotation == 0 else { return [] }
+        // Resizing a border can change the stored origin and width while leaving
+        // the opposite border fixed, up to floating-point roundoff.
+        return FilmCropEdge.allCases.filter { edge in
+            candidate.edges[edge] != .reliable && abs(candidate.crop.position(of: edge) - frame.crop.position(of: edge)) <= 1e-12
+        }
+    }
+
+    var reviewTargets: [ReviewTarget] {
+        var targets = [ReviewTarget]()
+        for frame in project.frames {
+            let edges = unresolvedEdges(for: frame)
+            if edges.isEmpty, currentConfidence(for: frame)?.needsReview == true {
+                targets.append(ReviewTarget(frameID: frame.id, edge: nil))
+            }
+            for edge in edges { targets.append(ReviewTarget(frameID: frame.id, edge: edge)) }
+        }
+        return targets
+    }
+
+    /// Review follows the editor order. It changes neither the export selection
+    /// nor the operator's zoom, and never marks a scan reviewed automatically.
+    func nextReviewTarget() {
+        guard canImportScan else { return }
+        let targets = reviewTargets
+        guard !targets.isEmpty else { return }
+        let next: Int
+        if let reviewTarget, let index = targets.firstIndex(of: reviewTarget) {
+            next = (index + 1) % targets.count
+        } else if let current = project.frames.firstIndex(where: { $0.id == selected }) {
+            // A manual correction may have just removed the selected frame's
+            // warning. Continue forward before wrapping to the beginning.
+            let remaining = Set(project.frames[current...].map(\.id))
+            next = targets.firstIndex { remaining.contains($0.frameID) } ?? 0
+        } else {
+            next = 0
+        }
+        let target = targets[next]
+        drawMode = 0
+        showStrip = true
+        select(target.frameID)
+        guard let rect = frame?.crop.cgRect else { return }
+        var center = CGPoint(x: rect.midX, y: rect.midY)
+        switch target.edge {
+        case .left: center.x = rect.minX
+        case .right: center.x = rect.maxX
+        case .top: center.y = rect.minY
+        case .bottom: center.y = rect.maxY
+        case nil: break
+        }
+        stripCenter = center
+        reviewTarget = target
+        reviewRevision += 1
     }
 
     private enum DetectionAction {
-        case automatic, sample(CGPoint), clearBase, calibrate(FilmRect, Double)
+        case automatic, sample(CGPoint), clearBase, calibrate(UUID?)
     }
 
     private func runDetection(_ action: DetectionAction, inBatch: Bool = false) {
         guard !busy, !exporting, !hasPresentedSheet || inBatch else { return }
         busy = true; detecting = true; detectionRevision += 1
         let revision = detectionRevision, geometry = frameRevision, generation = sourceGeneration
+        let format = project.filmFormat
         progress = filmText("正在分析画面边界…", "Analyzing frame boundaries…")
         detectionTask = Task {
             defer {
@@ -538,20 +613,29 @@ final class FilmStore {
             do {
                 let source = await renderer.sourceIdentifier
                 var options = automaticSource == source ? detectionOptions : FilmDetectionOptions()
+                options.format = format
+                var referenceID = automaticSource == source ? calibrationFrameID : nil
                 switch action {
                 case .automatic: break
                 case .sample(let point): options.base = try await renderer.sampleFilmBase(at: point)
                 case .clearBase: options.base = nil
-                case .calibrate(let crop, let angle): options.calibration = crop; options.calibrationAngle = angle
+                case .calibrate(let id): referenceID = id
                 }
+                // An edited reference provides the image bounds. Only a prior detection
+                // supplies a distinct transport slot; a hand-drawn crop has no measured pitch.
+                let reference = project.frames.first { $0.id == referenceID }
+                options.calibration = reference?.crop
+                options.calibrationSlot = reference?.detection?.slot
+                options.calibrationAngle = reference?.rotation ?? 0
                 let result = try await renderer.refineFrames(options: options) { update in
                     await self.detectionProgress(update, revision: revision)
                 }
                 try Task.checkCancellation()
                 guard generation == sourceGeneration, revision == detectionRevision,
-                      source == (await renderer.sourceIdentifier), geometry == frameRevision else { return }
+                      source == (await renderer.sourceIdentifier), geometry == frameRevision, project.filmFormat == format else { return }
                 if automaticSource != source { automaticFrames.removeAll(); automaticSource = source }
                 detectionOptions = options
+                calibrationFrameID = reference?.id
                 applyDetection(result)
             } catch is CancellationError {
                 if revision == detectionRevision { notice = filmText("已取消框选，原有画面框已保留。", "Detection cancelled. Existing frames were kept.") }
@@ -577,44 +661,84 @@ final class FilmStore {
             notice = filmText("未找到可靠帧间隙，请手动框选或调整现有裁切框。", "No reliable frame gaps found. Draw frames or edit the existing crop.")
             return
         }
+        // A hand-drawn or legacy crop lacks a transport slot. Matching it to the
+        // visible image also works when scanner margins cover most of the slot.
+        func overlap(_ lhs: FilmRect, _ rhs: FilmRect) -> Double {
+            let intersection = lhs.cgRect.intersection(rhs.cgRect)
+            guard !intersection.isNull else { return 0 }
+            let area = Double(intersection.width * intersection.height)
+            let union = lhs.width * lhs.height + rhs.width * rhs.height - area
+            return area / max(union, 0.000001)
+        }
+        let replacing = hasUntouchedPlaceholder
+        let existing = replacing ? [] : project.frames
         var matched = Set<UUID>()
         let updates = result.candidates.map { candidate in
-            // Refined gap coordinates can move. Match transport intervals by overlap instead
-            // of exact float equality, while reserving each existing frame for at most one candidate.
-            let previous = project.frames.filter { !matched.contains($0.id) }.compactMap { frame -> (FilmFrame, Double)? in
-                guard let slot = automaticFrames[frame.id]?.slot ?? (legacyDetectionIDs.contains(frame.id) ? frame.crop : nil) else { return nil }
-                let intersection = slot.cgRect.intersection(candidate.slot.cgRect)
-                let area = intersection.isNull ? 0 : Double(intersection.width * intersection.height)
-                let union = slot.width * slot.height + candidate.slot.width * candidate.slot.height - area
-                let overlap = area / max(union, 0.000001)
-                return overlap >= 0.5 ? (frame, overlap) : nil
-            }.max { $0.1 < $1.1 }?.0
+            // A hand crop can fill a missing slot, but a closer visual match
+            // must not steal an existing exposure's identity after a small shift.
+            let previous = existing.compactMap { frame -> (frame: FilmFrame, hasSlot: Bool, score: Double)? in
+                guard !matched.contains(frame.id) else { return nil }
+                let slot = automaticFrames[frame.id]?.slot
+                let score: Double
+                if let slot {
+                    score = overlap(slot, candidate.slot)
+                } else {
+                    // The only slot in a single exposure also spans the entire
+                    // source. A retained full scan and a trimmed image are distinct outputs.
+                    if frame.crop == FilmRect(), result.candidates.count > 1 || candidate.crop != frame.crop { return nil }
+                    if result.candidates.count > 1 {
+                        let rect = frame.crop.cgRect
+                        guard candidate.slot.cgRect.contains(CGPoint(x: rect.midX, y: rect.midY)) else { return nil }
+                    }
+                    score = max(overlap(frame.crop, candidate.crop), overlap(frame.crop, candidate.slot))
+                }
+                return score >= 0.5 ? (frame, slot != nil, score) : nil
+            }.max { lhs, rhs in
+                if lhs.hasSlot != rhs.hasSlot { return !lhs.hasSlot }
+                return lhs.score < rhs.score
+            }?.frame
             if let previous { matched.insert(previous.id) }
             return (candidate, previous)
         }
         let retired = Set(project.frames.filter { frame in
-            guard let previous = automaticFrames[frame.id] else { return false }
+            guard let previous = automaticFrames[frame.id], frame.id != calibrationFrameID,
+                  !selection.contains(frame.id) else { return false }
+            // A number can be a hand-entered slate. Only retire suggestions
+            // whose generated name was recorded and is still unchanged.
+            guard previous.generatedName == frame.name else { return false }
             return !matched.contains(frame.id) && frame.crop == previous.crop && frame.rotation == 0
         }.map(\.id))
-        guard !exceedsFrameLimit(adding: updates.filter { $0.1 == nil }.count, removing: retired.count) else {
+        let additions = updates.count { $0.1 == nil }
+        guard existing.count - retired.count + additions <= FilmProject.maximumFrames else {
             notice = frameLimitNotice
             return
         }
         var applied: [UUID: FilmFrameCandidate] = [:]
+        let scanOrder = existing.filter { matched.contains($0.id) }.map(\.id) == updates.compactMap { $0.1?.id }
         change { project in
-            if project.hasPlaceholderFrame { project.frames.removeAll() }
+            if replacing { project.frames.removeAll() }
             else { project.frames.removeAll { retired.contains($0.id) } }
-            for (candidate, previous) in updates {
-                if let previous {
+            // Fill newly recovered slots in scan order unless the operator has
+            // reordered the matched frames. In that case append new suggestions.
+            var insertion = project.frames.endIndex
+            if scanOrder, let first = project.frames.firstIndex(where: { matched.contains($0.id) }) { insertion = first }
+            for (suggestion, previous) in updates {
+                var candidate = suggestion
+                if let previous, let index = project.frames.firstIndex(where: { $0.id == previous.id }) {
+                    if scanOrder { insertion = index + 1 }
                     // Names are user metadata; only untouched geometry is eligible for refinement.
-                    guard previous.crop == automaticFrames[previous.id]?.crop, previous.rotation == 0,
-                          let index = project.frames.firstIndex(where: { $0.id == previous.id }) else { continue }
+                    guard previous.id != calibrationFrameID, previous.crop == automaticFrames[previous.id]?.crop,
+                          previous.rotation == 0 else { continue }
+                    candidate.generatedName = previous.detection?.generatedName
                     project.frames[index].crop = candidate.crop
                     project.frames[index].detection = candidate
                     applied[previous.id] = candidate
                 } else {
-                    let frame = FilmFrame(name: project.nextFrameName, crop: candidate.crop, detection: candidate)
-                    project.frames.append(frame)
+                    let name = project.nextFrameName
+                    candidate.generatedName = name
+                    let frame = FilmFrame(name: name, crop: candidate.crop, detection: candidate)
+                    project.frames.insert(frame, at: insertion)
+                    insertion += 1
                     applied[frame.id] = candidate
                 }
             }
@@ -624,19 +748,19 @@ final class FilmStore {
         let retained = Set(project.frames.map(\.id))
         automaticFrames = automaticFrames.filter { retained.contains($0.key) }
         reconcile(); if selected == nil { selected = project.frames.first?.id }
-        let unresolved = project.frames.filter { !unresolvedEdges(for: $0).isEmpty }.count
+        reviewTarget = nil
+        let unresolved = Set(reviewTargets.map(\.frameID)).count
         notice = unresolved > 0
-            ? String(format: filmText("已框选画面，%d 帧仍有边界需要检查。", "Frames detected; %d frames have edges to check."), unresolved)
+            ? String(format: filmText("已框选画面，%d 帧需复核。", "Frames detected. Review %d frames."), unresolved)
             : filmText("已框选画面，请核对后导出。", "Frames detected. Review before exporting.")
         if result.candidates.contains(where: { $0.edges.values.contains(.inferred) }) {
-            notice += " " + filmText("部分边界按帧间距推测，已保留重叠区域，请核对。",
-                                      "Some boundaries are estimated from frame spacing. Overlapping regions were kept; please review them.")
+            notice += " " + filmText("部分分界不确定，已保留重叠区域，请核对。",
+                                      "Check the overlap retained at uncertain boundaries.")
         }
     }
-    /// The untouched placeholder frame is replaced, not appended to.
-    private func exceedsFrameLimit(adding count: Int, removing: Int = 0) -> Bool {
-        let replacing = project.hasPlaceholderFrame
-        return (replacing ? 0 : project.frames.count - removing) + count > FilmProject.maximumFrames
+    /// A name or export check turns the initial full scan into an intended output.
+    private var hasUntouchedPlaceholder: Bool {
+        project.hasPlaceholderFrame && project.frames[0].name == "01" && !selection.contains(project.frames[0].id)
     }
     private var frameLimitNotice: String {
         String(format: filmText("添加帧会超过 %d 帧上限，未添加。", "Adding frames would exceed the %d-frame project limit; none were added."), FilmProject.maximumFrames)
@@ -650,8 +774,7 @@ final class FilmStore {
 
     func addFrame(_ rect: FilmRect? = nil) {
         guard canImportScan else { return }
-        // A full-scan placeholder has no next boundary; the first Add assigns a real slice.
-        let replacing = rect == nil && info != nil && project.hasPlaceholderFrame
+        let replacing = info != nil && hasUntouchedPlaceholder
         // Reject before changing selection: change() would otherwise restore the project
         // while leaving a nonexistent new frame selected.
         guard replacing || project.frames.count < FilmProject.maximumFrames else { notice = frameLimitNotice; return }
@@ -661,8 +784,10 @@ final class FilmStore {
             guard rect.valid else { return }
             crop = rect
         } else if let info {
-            var previous = replacing ? nil : project.frames.last?.crop
-            if !replacing, let frame = project.frames.last, let automatic = automaticFrames[frame.id],
+            // A whole-scan output occupies no transport slot. Add the first
+            // slice from the start even when the operator kept that output.
+            var previous = project.hasPlaceholderFrame ? nil : project.frames.last?.crop
+            if let frame = project.frames.last, let automatic = automaticFrames[frame.id],
                frame.crop == automatic.crop, frame.rotation == 0 {
                 // Removing base changes the visible crop, not the film's transport pitch.
                 // Keep measured along-strip intervals while inheriting the trimmed cross-axis bounds.
@@ -678,7 +803,7 @@ final class FilmStore {
             crop = next
         } else { crop = FilmRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8) }
         // A single sheet already filling the scan is a frame, not a repeatable placeholder.
-        if replacing && crop == project.frames[0].crop {
+        if project.hasPlaceholderFrame && crop == project.frames[0].crop {
             notice = filmText("扫描剩余长度不足以添加完整帧，请调整上一帧边界或手动框选。", "Not enough scan remains for a full frame. Adjust the previous boundary or draw a frame.")
             return
         }

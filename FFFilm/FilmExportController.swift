@@ -38,7 +38,12 @@ final class FilmExportController {
     private(set) var validationMessage: String?
     private(set) var revision = 0
     private(set) var job: FilmExportJob?
-    private var needsDestination = false
+    // The worker can stop while the restored job still needs verification.
+    // Only a completed check may unlock resume and retry for that job.
+    private enum Recovery: Equatable {
+        case ready, needsDirectory, unverified(bookmarkChanged: Bool)
+    }
+    private var recovery = Recovery.ready
     private(set) var isVerifying = false
     @ObservationIgnored private(set) var verificationTask: Task<Void, Never>?
     @ObservationIgnored private(set) var task: Task<Void, Never>?
@@ -57,8 +62,8 @@ final class FilmExportController {
     var canStart: Bool {
         !isRunning && !isChoosingDirectory && directory != nil && (preview?.outputCount ?? 0) > 0
     }
-    var canResume: Bool { !isRunning && !isVerifying && !needsDestination && canRun && (job?.pendingCount ?? 0) > 0 }
-    var canRetry: Bool { !isRunning && !isVerifying && !needsDestination && canRun && (job?.failedCount ?? 0) > 0 }
+    var canResume: Bool { !isRunning && recovery == .ready && canRun && (job?.pendingCount ?? 0) > 0 }
+    var canRetry: Bool { !isRunning && recovery == .ready && canRun && (job?.failedCount ?? 0) > 0 }
     var checkedCount: Int {
         if let workspace { return workspace.candidates(batchScope).reduce(0) { $0 + $1.store.selection.count } }
         return context.frames.filter { checked.contains($0.id) }.count
@@ -70,7 +75,7 @@ final class FilmExportController {
     }
 
     func openBatch(scope: FilmBatchScope) {
-        guard let workspace, !isRunning, !blocksDocument else { return }
+        guard let workspace, !isRunning, !isVerifying, !blocksDocument else { return }
         includesReadyOnly = false
         batchScope = scope
         organization = workspace.organization ?? (workspace.candidates(scope).count > 1 ? .folders : .flat)
@@ -78,6 +83,7 @@ final class FilmExportController {
             settings.scope = scope == .current ? (workspace.activeStore.selection.isEmpty ? .current : .checked) : .all
         }
         isPresented = true
+        refreshFreeSpace()
         refreshPreview()
     }
 
@@ -121,10 +127,15 @@ final class FilmExportController {
     func setDirectory(_ url: URL) {
         guard !isRunning else { return }
         directory = url
+        refreshFreeSpace()
+        refreshPreview()
+    }
+
+    private func refreshFreeSpace() {
+        guard let url = directory else { freeBytes = nil; return }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         freeBytes = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
-        refreshPreview()
     }
 
     func chooseDirectory(parent: NSWindow?) {
@@ -203,7 +214,12 @@ final class FilmExportController {
         run(indexes: indexes)
     }
 
-    var needsRecoveryDirectory: Bool { needsDestination && job != nil }
+    var needsVerification: Bool { recovery != .ready && job != nil }
+    var needsRecoveryDirectory: Bool { recovery == .needsDirectory && job != nil }
+    var verificationPaused: Bool {
+        guard case .unverified = recovery else { return false }
+        return !isVerifying && job != nil
+    }
 
     func chooseRecoveryDirectory() {
         guard needsRecoveryDirectory, !isChoosingDirectory else { return }
@@ -225,7 +241,15 @@ final class FilmExportController {
     /// Restored manifests are user-opened documents. Validate names, snapshots and prior outputs
     /// before a resume can read a scan or publish a file in the selected destination.
     func restore(_ savedJob: FilmExportJob?, authorizedDirectory: URL? = nil) {
+        guard !isRunning else { return }
         clearJob()
+        // A different batch must never inherit the previous client's output folder,
+        // even when the new batch has no job or its bookmark cannot be resolved.
+        directory = nil; freeBytes = nil; preview = nil; validationMessage = nil
+        if authorizedDirectory == nil {
+            settings = FilmExportSettings()
+            useSourceNames = true
+        }
         guard var saved = savedJob, let workspace else { return }
         // Older versions could save a job unchanged after the operator removed a scan.
         // Drop only those snapshots and their outputs; still validate every surviving entry.
@@ -248,17 +272,33 @@ final class FilmExportController {
         let resolved = authorizedDirectory ?? saved.directoryBookmark.flatMap { try? URL(resolvingBookmarkData: $0, options: .withSecurityScope,
                                             relativeTo: nil, bookmarkDataIsStale: &stale) }
         saved.phase = .cancelled; saved.activeSourceID = nil; saved.activeFileName = nil
-        job = saved
-        guard let resolved else { needsDestination = true; return }
+        guard let resolved else { job = saved; recovery = .needsDirectory; return }
         saved.directory = resolved
         if stale { saved.directoryBookmark = try? resolved.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) }
-        directory = resolved; needsDestination = false; isVerifying = true
-        let snapshot = saved
+        job = saved
+        recovery = .unverified(bookmarkChanged: stale || authorizedDirectory != nil)
+        verifyPublishedFiles()
+    }
+
+    func cancelVerification() {
+        guard isVerifying else { return }
+        verificationTask?.cancel()
+        verificationTask = nil
+        isVerifying = false
+    }
+
+    func verifyPublishedFiles() {
+        guard case .unverified(let bookmarkChanged) = recovery, !isVerifying,
+              let snapshot = job, let workspace, !workspace.blocksDocuments else { return }
+        isVerifying = true
         verificationTask = Task {
-            let changes = await snapshot.checkPublishedFiles(at: resolved, language: AppLanguagePreference.shared.language)
+            let changes = await snapshot.checkPublishedFiles(at: snapshot.directory, language: AppLanguagePreference.shared.language)
+            // A second check can start for the same job before the cancelled worker exits.
             guard !Task.isCancelled, self.job?.id == snapshot.id else { return }
             defer { isVerifying = false; verificationTask = nil }
-            guard let changes else { needsDestination = true; return }
+            guard let changes else { recovery = .needsDirectory; return }
+            directory = snapshot.directory
+            refreshFreeSpace()
             var verified = snapshot
             for (index, status) in changes {
                 verified.results[index].status = status
@@ -268,7 +308,8 @@ final class FilmExportController {
             }
             verified.phase = verified.pendingCount == 0 ? .finished : .cancelled
             job = verified
-            if !changes.isEmpty || stale || authorizedDirectory != nil { revision += 1 }
+            recovery = .ready
+            if !changes.isEmpty || bookmarkChanged { revision += 1 }
         }
     }
 
@@ -281,16 +322,36 @@ final class FilmExportController {
         return previous
     }
 
-    func undoSourceRemoval(previousJob: FilmExportJob?, revisionAtRemoval: Int) {
-        guard let previousJob, revision == revisionAtRemoval, !isRunning, !isVerifying else { return }
-        job = previousJob
+    func undoSourceRemoval(_ id: UUID, previousJob: FilmExportJob?, revisionAtRemoval: Int, wasUnverified: Bool) {
+        guard let previousJob, let source = previousJob.sources[id], !isRunning, !isVerifying else { return }
+        if var current = job {
+            // Verification and retries can update this job while the scan is absent.
+            // Keep their statuses, checksums and destination, and restore just this scan.
+            guard current.id == previousJob.id, current.sources[id] == nil else { return }
+            current.sources[id] = source
+            for (index, result) in previousJob.results.enumerated() where result.item.sourceID == id {
+                current.results.insert(result, at: index)
+            }
+            current.phase = current.pendingCount == 0 ? .finished : .cancelled
+            job = current
+        } else {
+            // Removing the last scan hides the job. A later explicit clear must win.
+            guard revision == revisionAtRemoval else { return }
+            job = previousJob
+        }
+        // A successful recheck of the remaining scans did not cover the restored one.
+        if wasUnverified && recovery == .ready {
+            recovery = .unverified(bookmarkChanged: false)
+            directory = nil
+            freeBytes = nil
+        }
     }
 
     func clearJob() {
         guard !isRunning else { return }
         if job != nil { revision += 1 }
-        verificationTask?.cancel(); verificationTask = nil; isVerifying = false
-        job = nil; needsDestination = false
+        cancelVerification()
+        job = nil; recovery = .ready
     }
 
     func revealFiles() {
@@ -302,12 +363,11 @@ final class FilmExportController {
 
     private func start(_ plan: FilmExportPlan) {
         guard !isRunning, let directory = plan.directory else { return }
-        needsDestination = false
+        recovery = .ready
         job = FilmExportJob(project: plan.project, sourceIdentifier: sourceIdentifier, directory: directory,
                             results: plan.items.map { FilmExportResult(item: $0, status: $0.skipped ? .skipped : .pending) }, sources: plan.sources)
         job?.directoryBookmark = try? directory.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
         job?.deferredSources = includesReadyOnly ? deferredNames : []
-        revision += 1
         run()
     }
 
@@ -316,6 +376,7 @@ final class FilmExportController {
         let indexes = requestedIndexes ?? snapshot.results.indices.filter { snapshot.results[$0].status == .pending }
         guard !indexes.isEmpty else { return }
         isRunning = true; cancellationRequested = false; job?.phase = .running
+        revision += 1
         task = Task {
             let access = snapshot.directory.startAccessingSecurityScopedResource()
             defer {
@@ -382,6 +443,8 @@ final class FilmExportController {
                     if Task.isCancelled || error is CancellationError { break }
                     job?.results[index].status = .failed(error.localizedDescription)
                 }
+                // Saving during a run captures only the statuses committed up to that point.
+                revision += 1
                 remainingSeconds = (ProcessInfo.processInfo.systemUptime - began) / Double(position + 1) * Double(indexes.count - position - 1)
             }
             remainingSeconds = nil

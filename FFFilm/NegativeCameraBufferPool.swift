@@ -4,10 +4,12 @@ import CoreVideo
 /// Serial capture-queue owner. Native YUV costs much less than two RGBAh frame copies.
 nonisolated final class NegativeCameraBufferPool {
     private var pool: CVPixelBufferPool?
-    private var dimensions: [Int] = []
-    private let capacity: Int
+    private var dimensions: (Int, Int, OSType) = (0, 0, 0)
+    private let allocationOptions: CFDictionary
 
-    init(capacity: Int = 6) { self.capacity = capacity }
+    init(capacity: Int = 6) {
+        allocationOptions = [kCVPixelBufferPoolAllocationThresholdKey: capacity] as CFDictionary
+    }
 
     /// Stopping capture releases unused storage; retained sampling/export sources stay valid.
     func flush() { if let pool { CVPixelBufferPoolFlush(pool, .excessBuffers) } }
@@ -15,7 +17,7 @@ nonisolated final class NegativeCameraBufferPool {
     func copy(_ source: CVPixelBuffer) throws -> CVPixelBuffer? {
         let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
         let format = CVPixelBufferGetPixelFormatType(source)
-        let key = [width, height, Int(format)]
+        let key = (width, height, format)
         if dimensions != key || pool == nil {
             var created: CVPixelBufferPool?
             let attributes: [String: Any] = [
@@ -31,8 +33,7 @@ nonisolated final class NegativeCameraBufferPool {
         }
         guard let pool else { throw NegativeFailure(key: "negative.error.memory") }
         var copied: CVPixelBuffer?
-        let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool,
-            [kCVPixelBufferPoolAllocationThresholdKey: capacity] as CFDictionary, &copied)
+        let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, allocationOptions, &copied)
         if status == kCVReturnWouldExceedAllocationThreshold { return nil }
         guard status == kCVReturnSuccess, let copied,
               CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else {
@@ -51,8 +52,14 @@ nonisolated final class NegativeCameraBufferPool {
             let targetStride = planes == 0 ? CVPixelBufferGetBytesPerRow(copied) : CVPixelBufferGetBytesPerRowOfPlane(copied, plane)
             let rows = planes == 0 ? height : CVPixelBufferGetHeightOfPlane(source, plane)
             guard let from, let to else { throw NegativeFailure(key: "negative.error.render") }
+            // Matching row padding lets us copy a whole plane, even when Y and UV are discontiguous.
+            if sourceStride == targetStride {
+                memcpy(to, from, rows * sourceStride)
+                continue
+            }
+            let rowBytes = min(sourceStride, targetStride)
             for row in 0..<rows {
-                memcpy(to.advanced(by: row * targetStride), from.advanced(by: row * sourceStride), min(sourceStride, targetStride))
+                memcpy(to.advanced(by: row * targetStride), from.advanced(by: row * sourceStride), rowBytes)
             }
         }
         // Recycled buffers must not keep a previous frame's profile, matrix or transfer function.

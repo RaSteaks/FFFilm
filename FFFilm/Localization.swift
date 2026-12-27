@@ -56,7 +56,8 @@ enum AppText {
     }
 
     static func summaryCount(_ count: Int) -> String {
-        resolve("summary.count", defaultValue: "\(count) setups", comment: "Number of setups in the recording summary.")
+        if count == 1 { return key("summary.single") }
+        return resolve("summary.count", defaultValue: "\(count) setups", comment: "Number of setups in the recording summary.")
     }
 
     static func summaryLine(count: Int, total: String) -> String {
@@ -64,26 +65,78 @@ enum AppText {
                 comment: "Compact summary line under the result: number of setups and their total storage.")
     }
 
-    /// Clipboard text for the whole summary: one line per setup, then the total and the estimate caveat.
-    static func summaryText(items: [SummaryItem], total: Double, unit: StorageUnit) -> String {
-        let lines = items.enumerated().map { index, item in
-            let settings = item.entry.settings
-            let calculation = item.calculation
-            let fps = calculation.captureFps
-            return "\(index + 1). \(item.entry.rig ?? "") \(calculation.cameraName) · \(calculation.modeLabel) · \(calculation.resolutionLabel) · \(calculation.codecName) · \(DisplayFormat.fps(fps)) fps · \(DisplayFormat.plannedDuration(settings.shootHours)) → \(DisplayFormat.compactStorage(calculation.dayTotalGb, unit: calculation.unit))"
-                + " · " + calculation.basis + (calculation.catalogRevision.map { " · " + $0 } ?? "")
-                + (calculation.reconstructed == true ? " · " + key("summary.reconstructed") : "")
-        }
-        let header = resolve("copy.summaryHeader", defaultValue: "Recording summary (\(items.count) setups)",
-                             comment: "First line of the copied recording summary.")
-        let footer = resolve("copy.summaryTotal", defaultValue: "Total: \(DisplayFormat.compactStorage(total, unit: unit))",
-                             comment: "Total line of the copied recording summary.")
-        return ([header] + lines + [footer, localized("technical.videoEstimate")]).joined(separator: "\n")
+    static func summaryAmount(_ summary: RecordingSummary, unit: StorageUnit) -> String {
+        let known = summary.estimatedCount
+        guard known > 0 else { return key("summary.unavailable") }
+        let amount = DisplayFormat.compactStorage(summary.totalGb, unit: unit)
+        guard known < summary.entries.count else { return amount }
+        return resolve("summary.subtotal", defaultValue: "Subtotal \(known)/\(summary.entries.count) · \(amount)")
     }
 
-    static func imported(sensorFps: Double, projectFps: Double) -> String {
-        // Name both values even though the action lives in the camera FPS row.
-        resolve("feedback.importedFPS",
+    static func cardChanges(_ count: Int) -> String {
+        resolve("plan.cardChanges", defaultValue: "Card changes · \(count)")
+    }
+
+    static func proxySummary(_ gigabytes: Double) -> String {
+        key("plan.proxy") + " " + DisplayFormat.proxyGigabytes(gigabytes)
+    }
+
+    /// A retired format must remain identifiable without substituting today's catalog defaults.
+    static func unavailableSummaryDetails(_ row: SummaryRow) -> String {
+        guard let entry = row.entry else {
+            return key("summary.unreadable") + " · " + row.indexID
+        }
+        let settings = entry.settings
+        // Unreconstructable legacy rows may also contain durations outside the current wheel range.
+        let duration = CaptureSettings.shootHoursRange.contains(settings.shootHours)
+            ? DisplayFormat.plannedDuration(settings.shootHours) : "\(settings.shootHours) h"
+        return [
+            entry.rig ?? "", settings.cameraId, settings.modeId, settings.resolutionId, settings.codecId,
+            "\(key("field.sensorFps")) \(DisplayFormat.fps(settings.sensorFps))",
+            "\(key("field.projectFps")) \(DisplayFormat.fps(settings.projectFps))",
+            settings.sensorOverdrive ? key("field.overdrive") : "", settings.mediaId, duration
+        ].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Keep unavailable rows in their original order and qualify every partial total.
+    static func summaryText(_ summary: RecordingSummary, unit: StorageUnit) -> String {
+        let lines = summary.entries.enumerated().map { index, row in
+            guard let entry = row.entry, let calculation = entry.snapshot else {
+                return "\(index + 1). \(unavailableSummaryDetails(row)) · " + key("rate.unknown")
+            }
+            let settings = entry.settings
+            let fps = calculation.captureFps
+            let allocation = entry.cardAllocation == true
+                ? "\(key("summary.oneCard")) · \(calculation.mediaLabel) · \(DisplayFormat.cardRuntime(calculation.captureRuntimeHours))"
+                : DisplayFormat.plannedDuration(settings.shootHours)
+            let camera = [entry.rig ?? "", calculation.cameraName].filter { !$0.isEmpty }.joined(separator: " ")
+            var line = "\(index + 1). \(camera) · \(calculation.modeLabel) · \(calculation.resolutionLabel) · \(calculation.codecName) · \(DisplayFormat.fps(fps)) fps · \(allocation) → \(DisplayFormat.compactStorage(calculation.dayTotalGb, unit: calculation.unit))"
+            if let proxy = entry.backup?.proxyGb, proxy > 0 { line += " · " + proxySummary(proxy) }
+            line += " · " + calculation.basis
+            if let revision = calculation.catalogRevision { line += " · " + revision }
+            if calculation.reconstructed == true { line += " · " + key("summary.reconstructed") }
+            return line
+        }
+        let header = resolve("copy.summaryHeader", defaultValue: "Recording summary (\(lines.count) setups)",
+                             comment: "First line of the copied recording summary.")
+        let amount = summaryAmount(summary, unit: unit)
+        let total = summary.estimatedCount == lines.count && !lines.isEmpty
+            ? resolve("copy.summaryTotal", defaultValue: "Total: \(amount)") : amount
+        var footer = [total]
+        if let backup = summary.dailyBackup {
+            footer.append(key("summary.firstDestination") + " · " + DisplayFormat.compactStorage(backup.firstGb, unit: unit))
+            footer.append(key("plan.allCopies") + " · " + DisplayFormat.compactStorage(backup.allGb, unit: unit))
+        } else if !lines.isEmpty {
+            footer.append(key("summary.backupUnavailable"))
+        }
+        return ([header] + lines + footer + [localized("technical.videoEstimate")]).joined(separator: "\n")
+    }
+
+    static func imported(sensorFps: Double, projectFps: Double?) -> String {
+        guard let projectFps else {
+            return resolve("feedback.importedCameraFPS", defaultValue: "Imported camera rate \(DisplayFormat.fps(sensorFps)) fps")
+        }
+        return resolve("feedback.importedFPS",
                 defaultValue: "Imported: camera \(DisplayFormat.fps(sensorFps)) fps · project \(DisplayFormat.fps(projectFps)) fps",
                 comment: "One-shot shutter FPS import feedback; values are sensor FPS then project FPS.")
     }
@@ -92,9 +145,9 @@ enum AppText {
         // Catalog mode names are verbatim technical terms and never localized.
         let mode = calculation.mode.label
         let fps = calculation.captureFps
-        let rate = DisplayFormat.number(unit.converted(decimalGB: calculation.sensorGbPerHour))
+        let rate = DisplayFormat.hourlyRate(calculation.sensorGbPerHour, unit: unit)
         let plan = DisplayFormat.compactStorage(calculation.dayTotalGb, unit: unit)
-        let runtime = DisplayFormat.duration(calculation.captureRuntimeHours)
+        let runtime = DisplayFormat.cardRuntime(calculation.captureRuntimeHours)
         let overdrive = settings.sensorOverdrive ? "ON" : "OFF"
         // Clipboard output answers only the active question, matching the visible result.
         let format = resolve("copy.recordingFormat",
@@ -103,6 +156,7 @@ enum AppText {
         switch task {
         case .capacity:
             answer = resolve("copy.capacityAnswer", defaultValue: "Recording time: \(DisplayFormat.plannedDuration(settings.shootHours))\nRequired storage: \(plan)")
+                + (calculation.requiredCards > 1 ? "\n\(calculation.media.label) · \(cardChanges(calculation.requiredCards - 1))" : "")
         case .runtime:
             answer = resolve("copy.runtimeAnswer", defaultValue: "Media: \(calculation.media.label)\nAvailable recording time: \(runtime)")
         }
@@ -127,8 +181,14 @@ enum AppText {
             summary += "\n" + resolve("copy.shutterPreference", defaultValue: "Preferred angle: \(DisplayFormat.shutterNumber(settings.preferredAngle))°")
         }
         if settings.needsLight {
-            let frequency = settings.light == .displays ? settings.displayRefreshRates : DisplayFormat.shutterNumber(settings.lightHz)
-            summary += "\n" + resolve("copy.shutterLight", defaultValue: "Light model: \(resource(settings.light.label)) · \(frequency) Hz")
+            // The mains labels already include the assumed light-pulse rate.
+            var model = resource(settings.light.label)
+            switch settings.light {
+            case .mains50, .mains60: break
+            case .displays: model += " · \(settings.displayRefreshRates) Hz"
+            case .custom: model += " · \(DisplayFormat.shutterNumber(settings.lightHz)) Hz"
+            }
+            summary += "\n" + resolve("copy.shutterLight", defaultValue: "Light model: \(model)")
         }
         if calculation.status == .exceedsMaximum {
             summary += "\n" + shutterOverLimit(settings.maxAngle)
@@ -141,6 +201,9 @@ enum AppText {
         }
         if let matches = calculation.matchesLightCycles {
             summary += "\n" + key(matches ? "shutter.cyclesAligned" : "shutter.cyclesPartial")
+        }
+        if let matches = calculation.maximumMatchesLightCycles {
+            summary += "\n" + key(matches ? "shutter.limitAligned" : "shutter.limitPartial")
         }
         guard let compromise = calculation.compromise else { return summary }
         // Copy the qualification and reference angle as well as the main exposure; in matching

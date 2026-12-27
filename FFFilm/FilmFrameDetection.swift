@@ -8,6 +8,7 @@ nonisolated enum FilmFrameDetection {
     private typealias Color = SIMD3<Double>
     private struct Row {
         var lanes: [Color]
+        var laneTextures: [Double]
         var color: Color
         var texture: Double
     }
@@ -19,6 +20,7 @@ nonisolated enum FilmFrameDetection {
         var quality: Double
         var edgeSupport: Double
         var strong: Bool
+        var slope = 0.0
     }
 
     /// Compatibility entry point: callers measuring pitch still receive gap-center intervals.
@@ -32,7 +34,9 @@ nonisolated enum FilmFrameDetection {
     }
 
     static func analyze(pixels: [UInt8], width: Int, height: Int,
-                        performance: inout FilmPerformance, baseColor: SIMD3<Double>? = nil) -> FilmDetectionResult {
+                        performance: inout FilmPerformance, baseColor: SIMD3<Double>? = nil, baseCrossPosition: Double = 0.5,
+                        preferredPitches: [Double] = [], perforationPitch: Double? = nil,
+                        format: FilmFormat? = nil) -> FilmDetectionResult {
         let started = ContinuousClock.now
         let (area, overflow) = width.multipliedReportingOverflow(by: height)
         guard width > 0, height > 0, !overflow, area <= Int.max / 4,
@@ -45,41 +49,39 @@ nonisolated enum FilmFrameDetection {
             return Color(Double(pixels[offset]), Double(pixels[offset + 1]), Double(pixels[offset + 2]))
         }
 
-        // Seven independent bands cover the image area, leaving edge markings and sprockets out.
-        // Medians of five samples tolerate isolated dust without scanning every preview pixel.
-        let rows: [Row] = (0..<length).map { position in
-            var lanes: [Color] = [], textures: [Double] = []
-            for lane in 0..<7 {
-                let samples = (0..<5).map { sample in
-                    let fraction = 0.2 + 0.6 * (Double(lane) + (Double(sample) + 0.5) / 5) / 7
-                    return pixel(position, min(cross - 1, Int(Double(cross) * fraction)))
-                }
-                let color = median(samples)
-                lanes.append(color)
-                textures.append(percentile(samples.map { difference($0, color) }, 0.75))
-            }
-            let color = median(lanes)
-            let spread = percentile(lanes.map { difference($0, color) }, 0.8)
-            return Row(lanes: lanes, color: color, texture: max(spread, percentile(textures, 0.7)))
-        }
+        var rows = measureRows(length: length, cross: cross, pixel: pixel)
         // Adapt to scan grain, but cap tolerance so textured scenes cannot teach us to ignore texture.
         let noise = min(10, max(3, percentile(rows.map(\.texture), 0.15) * 1.5 + 2))
         let colorTolerance = noise * 1.75
+        let baseTolerance = max(14, noise * 2.5)
         let sceneColor = median(rows.map(\.color))
         var marginColor: Color? = baseColor
+        var manualReference = baseColor
+        var rails: FilmRailEvidence?
         // Prefer the innermost stable pair of margins. An outer black scanner holder must
         // not make black objects inside a negative look more convincing than the orange base.
-        for fraction in [0.04, 0.09, 0.14] where baseColor == nil {
+        for fraction in [0.04, 0.09, 0.14] {
             let first = (0..<24).map { pixel(min(length - 1, (2 * $0 + 1) * length / 48), Int(Double(cross) * fraction)) }
             let last = (0..<24).map { pixel(min(length - 1, (2 * $0 + 1) * length / 48), min(cross - 1, Int(Double(cross) * (1 - fraction)))) }
             let firstColor = median(first), lastColor = median(last)
             let color = (firstColor + lastColor) / 2
-            if difference(firstColor, lastColor) <= colorTolerance,
-               difference(color, sceneColor) > max(6, noise),
+            if difference(color, sceneColor) > max(6, noise),
                first.filter({ difference($0, firstColor) <= colorTolerance }).count >= 20,
-               last.filter({ difference($0, lastColor) <= colorTolerance }).count >= 20 {
+               last.filter({ difference($0, lastColor) <= colorTolerance }).count >= 20,
+               let pair = FilmRailEvidence(fraction: fraction, first: firstColor, last: lastColor, tolerance: colorTolerance) {
+                // A click guides gap classification. Keep independently measured
+                // rails only if their illumination at the click agrees with it.
+                if let baseColor {
+                    let corrected = baseColor - pair.gradient * (baseCrossPosition - 0.5)
+                    guard difference(corrected, color) <= baseTolerance else { continue }
+                    manualReference = corrected
+                }
                 marginColor = color
+                rails = pair
             }
+        }
+        if let rails, rails.gradient != .zero {
+            rows = measureRows(length: length, cross: cross, gradient: rails.gradient, pixel: pixel)
         }
         let minimumWidth = max(2, length / 900)
         let maximumWidth = min(length / 8, max(12, Int(Double(cross) * 0.18)))
@@ -113,17 +115,8 @@ nonisolated enum FilmFrameDetection {
             for lane in 0..<7 {
                 let before = median(rows[(start - flankWidth)..<start].map { $0.lanes[lane] })
                 let after = median(rows[end..<(end + flankWidth)].map { $0.lanes[lane] })
-                let left = color - before, right = color - after
-                let contrast = min(difference(color, before), difference(color, after))
-                // Different scenes may change different RGB channels relative to the same base.
-                // Reject significant reversals within a channel (an intermediate scene color),
-                // rather than requiring the two scene-to-base vectors to have similar hues.
-                let reversesChannel = (0..<3).contains { channel in
-                    min(left[channel], right[channel]) < -minimumContrast
-                        && max(left[channel], right[channel]) > minimumContrast
-                }
-                if contrast >= minimumContrast, !reversesChannel {
-                    contrasts.append(contrast)
+                if let strength = twoSidedContrast(of: color, before: before, after: after, minimum: minimumContrast) {
+                    contrasts.append(strength)
                 }
             }
             guard contrasts.count >= 3 else { continue }
@@ -137,16 +130,28 @@ nonisolated enum FilmFrameDetection {
                             edgeSupport: support, strong: contrasts.count >= 6))
         }
 
+        // A slanted seam can be narrower than its displacement across the
+        // strip. Recheck each lane before rejecting it for high row texture.
+        if cross >= 64 {
+            let slanted = slantedGaps(rows, cross: cross, minimumFrame: minimumFrame,
+                                     maximumWidth: maximumWidth, flank: flankWidth,
+                                     noise: noise, margin: marginColor)
+            for gap in slanted {
+                if let index = gaps.firstIndex(where: { $0.start < gap.end && gap.start < $0.end }) {
+                    gaps[index] = gap
+                } else { gaps.append(gap) }
+            }
+        }
+
         // Learn one base color from compatible gaps; never mix unrelated dark and bright scene bands.
         // Repetition has a capped bonus, so numerous weak scene candidates cannot win by count alone.
-        let baseTolerance = max(14, noise * 2.5)
         // Use the same minimum frame extent as candidate eligibility. A stricter second
         // cutoff discards alternating valid frames after aspect-preserving resampling.
         let separation = max(8, minimumFrame)
         var best: [Gap] = [], bestScore = 0.0
         var bestCorroborated = false
         for seed in gaps where seed.strong {
-            if let baseColor, difference(seed.color, baseColor) > baseTolerance { continue }
+            if let manualReference, difference(seed.color, manualReference) > baseTolerance { continue }
             let compatible = gaps.filter { $0.strong && difference($0.color, seed.color) <= baseTolerance }
                 .sorted { $0.quality > $1.quality }
             var group: [Gap] = []
@@ -166,68 +171,190 @@ nonisolated enum FilmFrameDetection {
                 best = group; bestScore = score; bestCorroborated = corroborated
             }
         }
-        // Underexposed image edges may match the base in most lanes. Admit weaker
-        // transitions only when three compatible bands independently establish a regular pitch.
-        // Irregular/short strips keep the original strong-evidence path.
-        var selected = best.sorted { $0.center < $1.center }
-        let seeds = best.first.map { [$0.color] } ?? baseColor.map { [$0] } ?? gaps.map(\.color)
-        var supportedScore = -Double.infinity
-        for seed in seeds {
-            let compatible = gaps.filter { difference($0.color, seed) <= baseTolerance }.sorted { $0.center < $1.center }
-            guard regularPitch(compatible, cross: cross) != nil else { continue }
-            let score = compatible.map { $0.quality + 0.45 * $0.edgeSupport }.reduce(0, +) / Double(compatible.count)
-            if score > supportedScore { selected = compatible; supportedScore = score }
+        // Keep close competitors until the sequence fit. Picking the locally
+        // sharpest stripe first could otherwise discard the true gap.
+        let reference = manualReference ?? best.first?.color
+        let plausible = gaps.filter { gap in
+            reference.map { difference(gap.color, $0) <= baseTolerance } ?? true
         }
-        var normalizedGaps = selected.map {
-            FilmDetectedGap(start: Double($0.start) / Double(length), end: Double($0.end) / Double(length),
-                            color: $0.color, corroborated: selected.count > 1 || $0.edgeSupport >= 0.5,
-                            inferred: !$0.strong)
+        func normalized(_ gap: Gap, corroborated: Bool = false) -> FilmDetectedGap {
+            FilmDetectedGap(start: Double(gap.start) / Double(length), end: Double(gap.end) / Double(length),
+                            color: gap.color, corroborated: corroborated || gap.edgeSupport >= 0.5,
+                            inferred: !gap.strong, quality: gap.quality, slope: gap.slope)
         }
-        if let pitch = regularPitch(selected, cross: cross), let first = selected.first {
-            let phase = Double(first.center).truncatingRemainder(dividingBy: pitch)
-            let tailError = abs(Double(length) - (phase + ((Double(length) - phase) / pitch).rounded() * pitch))
-            // Extrapolation needs BOTH scan ends to agree with the measured lattice. This
-            // prevents extending a short run of scene stripes across a leader or mixed-format strip.
-            if min(phase, pitch - phase) <= pitch * 0.12, tailError <= pitch * 0.12 {
-                let halfWidth = max(1, percentile(selected.map { Double($0.end - $0.start) }, 0.5) / 2)
-                let base = median(selected.map(\.color))
-                for center in stride(from: phase + pitch, to: Double(length) - pitch * 0.5, by: pitch) {
-                    guard selected.allSatisfy({ abs(Double($0.center) - center) > pitch * 0.2 }) else { continue }
-                    let start = max(0, Int((center - halfWidth).rounded()))
-                    let end = min(length, Int((center + halfWidth).rounded()))
-                    let matching = rows[start..<end].filter { $0.texture <= noise && difference($0.color, base) <= colorTolerance }.count
-                    guard matching * 4 >= (end - start) * 3 else { continue }
-                    let neighbors = [(center - pitch * 0.85, center - pitch * 0.15),
-                                     (center + pitch * 0.15, center + pitch * 0.85)]
-                    // A base-colored leader/trailer is not evidence of another photograph.
-                    // Require some image information inside each adjacent frame, away from its edges.
-                    guard neighbors.allSatisfy({ lower, upper in
-                        let lo = max(0, Int(lower)), hi = min(length, Int(upper))
-                        guard hi > lo else { return false }
-                        let imageRows = rows[lo..<hi].filter {
-                            // A small subject can disappear in the row median of an otherwise
-                            // nearly transparent exposure, but survive in an individual robust lane.
-                            $0.texture > noise || $0.lanes.contains { difference($0, base) > colorTolerance }
-                        }.count
-                        return imageRows >= max(3, (hi - lo) / 30)
-                    }) else { continue }
-                    normalizedGaps.append(FilmDetectedGap(start: Double(start) / Double(length), end: Double(end) / Double(length),
-                        color: base, corroborated: true, inferred: true))
-                }
-                normalizedGaps.sort { $0.center < $1.center }
-            }
-        }
+        let measured = plausible.sorted { $0.center < $1.center }.map { normalized($0) }
+        let fallback = best.sorted { $0.center < $1.center }.map { normalized($0, corroborated: best.count > 1) }
+        let normalizedGaps = optimizedGaps(measured, fallback: fallback, rows: rows,
+                                           cross: cross, noise: noise, preferredPitches: preferredPitches,
+                                           perforationPitch: perforationPitch, format: format)
         performance.record(.coarseDetection, since: started)
         let boundaryStart = ContinuousClock.now
         let result = assemble(gaps: normalizedGaps, marginColor: marginColor, tolerance: colorTolerance,
-                              pixels: pixels, width: width, height: height)
+                              pixels: pixels, width: width, height: height, rails: rails)
         performance.record(.boundaries, since: boundaryStart)
         return result
     }
 
+    private static func measureRows(length: Int, cross: Int, gradient: Color = .zero, pixel: (Int, Int) -> Color) -> [Row] {
+        // Seven independent bands cover the image area, leaving edge markings and sprockets out.
+        // Medians of five samples tolerate isolated dust without scanning every preview pixel.
+        // On wider previews the three central samples stay close enough to
+        // see a narrow oblique seam. The two outer samples still test texture.
+        let spacing = min(0.2, 6 * 7 / (0.6 * Double(cross)))
+        let fractions = [0.1, 0.5 - spacing, 0.5, 0.5 + spacing, 0.9]
+        let samplesByLane = (0..<7).map { lane in
+            fractions.map { sample in
+                let fraction = 0.2 + 0.6 * (Double(lane) + sample) / 7
+                let index = min(cross - 1, Int(Double(cross) * fraction))
+                return (index, gradient * (Double(index) / Double(cross) - 0.5))
+            }
+        }
+        return (0..<length).map { position in
+            var lanes: [Color] = [], textures: [Double] = [], laneTextures: [Double] = []
+            lanes.reserveCapacity(7)
+            textures.reserveCapacity(7)
+            laneTextures.reserveCapacity(7)
+            for positions in samplesByLane {
+                func sample(_ i: Int) -> Color { pixel(position, positions[i].0) - positions[i].1 }
+                let lane = measureLane(sample(0), sample(1), sample(2), sample(3), sample(4))
+                lanes.append(lane.color)
+                textures.append(lane.fourth)
+                laneTextures.append(lane.third)
+            }
+            let color = median(lanes)
+            let spread = percentile(lanes.map { difference($0, color) }, 0.8)
+            return Row(lanes: lanes, laneTextures: laneTextures, color: color, texture: max(spread, percentile(textures, 0.7)))
+        }
+    }
+
+    /// The middle two of four values are the larger pair minimum and the
+    /// smaller pair maximum (in either order). Inserting the fifth clips it
+    /// to that interval for the median, independently for each RGB channel.
+    private static func measureLane(_ a: Color, _ b: Color, _ c: Color, _ d: Color, _ e: Color)
+        -> (color: Color, third: Double, fourth: Double) {
+        let x = simd_max(simd_min(a, b), simd_min(c, d))
+        let y = simd_min(simd_max(a, b), simd_max(c, d))
+        let color = simd_clamp(e, simd_min(x, y), simd_max(x, y))
+
+        // Texture uses both the third and fourth deviations. The latter is
+        // the second largest, so it also needs the larger pair maximum.
+        let da = difference(a, color), db = difference(b, color)
+        let dc = difference(c, color), dd = difference(d, color)
+        let de = difference(e, color)
+        let left = max(da, db), right = max(dc, dd)
+        let u = max(min(da, db), min(dc, dd)), v = min(left, right)
+        let upper = max(u, v)
+        let third = min(max(de, min(u, v)), upper)
+        let fourth = max(upper, min(de, max(left, right)))
+        return (color, third, fourth)
+    }
+
+    /// Consolidated tile observations are expressed in the whole preview's
+    /// normalized coordinate system. Never treat the edge of a tile as a cut.
+    static func optimizedGaps(_ gaps: [FilmDetectedGap], pixels: [UInt8], width: Int, height: Int,
+                              preferredPitches: [Double], perforationPitch: Double? = nil,
+                              rails: FilmRailEvidence? = nil, format: FilmFormat? = nil) -> [FilmDetectedGap] {
+        let sorted = gaps.sorted { $0.center < $1.center }
+        guard gaps.count >= 3 else { return sorted }
+        let horizontal = width >= height
+        let length = max(width, height), cross = min(width, height)
+        let rows = measureRows(length: length, cross: cross, gradient: rails?.gradient ?? .zero) { position, transverse in
+            let index = (horizontal ? transverse * width + position : position * width + transverse) * 4
+            return Color(Double(pixels[index]), Double(pixels[index + 1]), Double(pixels[index + 2]))
+        }
+        let noise = min(10, max(3, percentile(rows.map(\.texture), 0.15) * 1.5 + 2))
+        return optimizedGaps(sorted, fallback: sorted, rows: rows, cross: cross,
+                             noise: noise, preferredPitches: preferredPitches, perforationPitch: perforationPitch,
+                             format: format)
+    }
+
+    private static func optimizedGaps(_ gaps: [FilmDetectedGap], fallback: [FilmDetectedGap],
+                                      rows: [Row], cross: Int, noise: Double,
+                                      preferredPitches: [Double], perforationPitch: Double?,
+                                      format: FilmFormat?) -> [FilmDetectedGap] {
+        let length = Double(rows.count)
+        guard let fit = FilmGapSequence.fit(gaps, length: length, cross: Double(cross), preferredPitches: preferredPitches),
+              let first = fit.anchors.first, let last = fit.anchors.last else { return fallback }
+        let base = median(fit.anchors.map { $0.gap.color })
+        // A sequence of unrelated scene colors is not evidence of film base.
+        guard fit.anchors.allSatisfy({ difference($0.gap.color, base) <= max(14, noise * 2.5) }) else { return fallback }
+        var selected = fit.anchors.map { anchor in
+            var gap = anchor.gap
+            gap.corroborated = true
+            return gap
+        }
+        // Two different 120 formats can span one long slot or nearly two
+        // regular slots. A 135 half-frame needs a measured four-hole interval.
+        // Either split also requires an independently supported band.
+        let innerPitches = format == .film120 ? preferredPitches : perforationPitch.map { [4 * $0] } ?? []
+        var measuredSplits = Set<Int>()
+        func supportsInterval(_ fraction: Double) -> Bool {
+            innerPitches.contains { abs(fraction * length - $0) <= max(1, $0 * 0.05) }
+        }
+        for gap in fallback {
+            guard selected.allSatisfy({ abs($0.center - gap.center) * length > 0.2 * fit.pitch }) else { continue }
+            if let (left, right) = zip(fit.anchors, fit.anchors.dropFirst()).first(where: { left, right in
+                left.gap.center < gap.center && gap.center < right.gap.center
+            }) {
+                let periods = right.slot - left.slot
+                if !left.gap.inferred, !right.gap.inferred, !gap.inferred,
+                   gap.corroborated, gap.quality >= 0.5,
+                   supportsInterval(gap.center - left.gap.center),
+                   supportsInterval(right.gap.center - gap.center) {
+                    measuredSplits.insert(left.slot)
+                } else {
+                    // A missing anchor leaves more room for an unrelated scene stripe.
+                    // Admit a measured replacement only near an interior transport slot.
+                    guard periods > 1 else { continue }
+                    let offset = (gap.center - left.gap.center) * Double(periods) / (right.gap.center - left.gap.center)
+                    let slot = offset.rounded()
+                    guard slot >= 1, slot < Double(periods), abs(offset - slot) <= FilmGapSequence.slotTolerance else { continue }
+                }
+            }
+            selected.append(gap)
+        }
+        let halfWidth = max(1, percentile(fit.anchors.map { ($0.gap.end - $0.gap.start) * length }, 0.5) / 2)
+        let tolerance = noise * 1.75
+        func consider(_ center: Double, pitch: Double) {
+            guard selected.allSatisfy({ abs($0.center * length - center) > pitch * 0.2 }) else { return }
+            let start = max(0, Int((center - halfWidth).rounded()))
+            let end = min(rows.count, Int((center + halfWidth).rounded()))
+            guard end > start else { return }
+            let matching = rows[start..<end].count { $0.texture <= noise && difference($0.color, base) <= tolerance }
+            guard matching * 4 >= (end - start) * 3 else { return }
+            // Do not turn a clear leader/trailer into another exposure. A
+            // narrow subject in one lane still counts on an underexposed scan.
+            for direction in [-1.0, 1.0] {
+                let middle = center + direction * pitch * 0.5
+                let lo = max(0, Int(middle - 0.35 * pitch)), hi = min(rows.count, Int(middle + 0.35 * pitch))
+                guard hi > lo else { return }
+                let content = rows[lo..<hi].count {
+                    $0.texture > noise || $0.lanes.contains { difference($0, base) > tolerance }
+                }
+                guard content >= max(3, (hi - lo) / 30) else { return }
+            }
+            selected.append(FilmDetectedGap(start: Double(start) / length, end: Double(end) / length,
+                                            color: base, corroborated: true, inferred: true, quality: 0))
+        }
+        // Do not add a second, equally spaced cut inside a measured mixed pair.
+        for (left, right) in zip(fit.anchors, fit.anchors.dropFirst()) where !measuredSplits.contains(left.slot) {
+            let count = right.slot - left.slot
+            let interval = (right.gap.center - left.gap.center) * length / Double(count)
+            for step in 1..<count { consider(left.gap.center * length + Double(step) * interval, pitch: interval) }
+        }
+        // Extrapolate beyond the anchors only when both ends support the grid.
+        let firstSlot = -fit.origin / fit.pitch, lastSlot = (length - fit.origin) / fit.pitch
+        if abs(firstSlot.rounded() - firstSlot) <= 0.12, abs(lastSlot.rounded() - lastSlot) <= 0.12 {
+            for slot in (Int(firstSlot.rounded()) + 1)..<Int(lastSlot.rounded()) where slot < first.slot || slot > last.slot {
+                consider(fit.origin + Double(slot) * fit.pitch, pitch: fit.pitch)
+            }
+        }
+        return selected.sorted { $0.center < $1.center }
+    }
+
     /// Segment analysis contributes gaps only; tile ends must never become artificial cuts.
     static func assemble(gaps: [FilmDetectedGap], marginColor: SIMD3<Double>?, tolerance: Double = 6,
-                         pixels: [UInt8], width: Int, height: Int) -> FilmDetectionResult {
+                         pixels: [UInt8], width: Int, height: Int, rails: FilmRailEvidence? = nil) -> FilmDetectionResult {
         let horizontal = width >= height
         let boundaries = [0.0] + gaps.map(\.center) + [1.0]
         let slots = zip(boundaries, boundaries.dropFirst()).map { start, end in
@@ -240,10 +367,15 @@ nonisolated enum FilmFrameDetection {
         }
         var candidates: [FilmFrameCandidate] = []
         for (index, slot) in slots.enumerated() where slot.valid {
-            let neighbors = [index - 1, index].filter { gaps.indices.contains($0) }.map { gaps[$0].color }
-            guard let base = neighbors.isEmpty ? marginColor : median(neighbors) else { continue }
+            let neighbors = [index - 1, index].filter { gaps.indices.contains($0) }.map { gaps[$0] }
+            let trusted = neighbors.filter { $0.corroborated && !$0.inferred && $0.quality > 0 }
+            let base: Color
+            if !trusted.isEmpty { base = median(trusted.map(\.color)) }
+            else if let marginColor { base = marginColor }
+            else if !neighbors.isEmpty { base = median(neighbors.map(\.color)) }
+            else { continue }
             var candidate = fit(slot: slot, base: base, tolerance: tolerance,
-                                pixels: pixels, width: width, height: height)
+                                pixels: pixels, width: width, height: height, gradient: rails?.gradient ?? .zero)
             if let background, let scannerBounds, difference(background, base) > 20 {
                 let localBounds = fit(slot: slot, base: background, tolerance: 3,
                                       pixels: pixels, width: width, height: height)
@@ -276,12 +408,24 @@ nonisolated enum FilmFrameDetection {
             }
             var lower = horizontal ? candidate.crop.x : candidate.crop.y
             var upper = horizontal ? candidate.crop.x + candidate.crop.width : candidate.crop.y + candidate.crop.height
-            if index > 0, gaps[index - 1].inferred {
-                lower = gaps[index - 1].start
+            // The center of a tilted seam can cross real picture pixels near
+            // the corners. Preserve its full transverse envelope on both sides.
+            func overlap(_ gap: FilmDetectedGap) -> Double? {
+                let longSide = Double(max(width, height))
+                let sweep = abs(gap.slope) * Double(min(width, height)) / longSide
+                if gap.inferred { return (gap.end - gap.start + sweep) / 2 }
+                let protrusion = (sweep - (gap.end - gap.start)) / 2
+                // A lane center is quantized to one preview pixel.
+                return protrusion > 0 ? protrusion + 1 / longSide : nil
+            }
+            if index > 0, let padding = overlap(gaps[index - 1]) {
+                let gap = gaps[index - 1]
+                lower = max(0, gap.slope == 0 ? gap.start : gap.center - padding)
                 candidate.edges[horizontal ? .left : .top] = .inferred
             }
-            if index < gaps.count, gaps[index].inferred {
-                upper = gaps[index].end
+            if index < gaps.count, let padding = overlap(gaps[index]) {
+                let gap = gaps[index]
+                upper = min(1, gap.slope == 0 ? gap.end : gap.center + padding)
                 candidate.edges[horizontal ? .right : .bottom] = .inferred
             }
             // Retain the entire uncertain band on BOTH frames rather than erasing faint image
@@ -293,13 +437,16 @@ nonisolated enum FilmFrameDetection {
                 candidates.append(candidate)
             }
         }
-        return FilmDetectionResult(gaps: gaps, splitFrames: gaps.isEmpty ? [] : slots, candidates: candidates, scannerBackground: background)
+        return FilmDetectionResult(gaps: gaps, splitFrames: gaps.isEmpty ? [] : slots,
+                                   candidates: candidates, scannerBackground: background,
+                                   marginColor: marginColor, tolerance: tolerance, rails: rails)
     }
 
     /// Look inward from a known base boundary, requiring independent rays to agree.
     /// The outermost supported transition preserves corners of slightly slanted frames.
     static func fit(slot: FilmRect, base: SIMD3<Double>, tolerance: Double,
-                    pixels: [UInt8], width: Int, height: Int, minimumRays: Int = 8) -> FilmFrameCandidate {
+                    pixels: [UInt8], width: Int, height: Int, minimumRays: Int = 8,
+                    gradient: SIMD3<Double> = .zero) -> FilmFrameCandidate {
         let x0 = Int((slot.x * Double(width)).rounded()), y0 = Int((slot.y * Double(height)).rounded())
         let x1 = min(width, Int(((slot.x + slot.width) * Double(width)).rounded()))
         let y1 = min(height, Int(((slot.y + slot.height) * Double(height)).rounded()))
@@ -320,7 +467,8 @@ nonisolated enum FilmFrameDetection {
                     let x = x0 + (vertical ? along : cross), y = y0 + (vertical ? cross : along)
                     let offset = (y * width + x) * 4
                     let color = Color(Double(pixels[offset]), Double(pixels[offset + 1]), Double(pixels[offset + 2]))
-                    if difference(color, base) <= tolerance {
+                    let fraction = width >= height ? Double(y) / Double(height) : Double(x) / Double(width)
+                    if difference(color, base + gradient * (fraction - 0.5)) <= tolerance {
                         if changedRun > 0 { break }
                         baseRun += 1
                     } else {
@@ -419,13 +567,83 @@ nonisolated enum FilmFrameDetection {
         return bounds
     }
 
-    private static func regularPitch(_ gaps: [Gap], cross: Int) -> Double? {
-        guard gaps.count >= 3 else { return nil }
-        let distances = zip(gaps, gaps.dropFirst()).map { Double($1.center - $0.center) }
-        let pitch = percentile(distances, 0.5)
-        guard (0.55...1.8).contains(pitch / Double(cross)),
-              distances.allSatisfy({ abs($0 - pitch) <= pitch * 0.08 }) else { return nil }
-        return pitch
+    private static func twoSidedContrast(of color: Color, before: Color, after: Color,
+                                         minimum: Double) -> Double? {
+        let contrast = min(difference(color, before), difference(color, after))
+        guard contrast >= minimum else { return nil }
+        // Different scene hues are allowed, but not a reversal in one channel.
+        let left = color - before, right = color - after
+        for channel in 0..<3 where min(left[channel], right[channel]) < -minimum
+            && max(left[channel], right[channel]) > minimum { return nil }
+        return contrast
+    }
+
+    /// Link independently measured plateaus across lanes. Searching neighboring
+    /// lanes at the same axial pixel would erase seams thinner than their tilt.
+    private static func slantedGaps(_ rows: [Row], cross: Int, minimumFrame: Int, maximumWidth: Int,
+                                    flank: Int, noise: Double, margin: Color?) -> [Gap] {
+        struct Band {
+            let center: Double
+            let width: Int
+            let color: Color
+            let strength: Double
+        }
+        let spacing = Double(cross) * 0.6 / 7
+        let widthLimit = min(maximumWidth, max(5, Int(ceil(spacing))))
+        var lanes = Array(repeating: [Band](), count: 7)
+        for lane in lanes.indices {
+            var index = 0
+            while index < rows.count {
+                guard rows[index].laneTextures[lane] <= noise else { index += 1; continue }
+                let start = index, reference = rows[start].lanes[lane]
+                index += 1
+                while index < rows.count, rows[index].laneTextures[lane] <= noise,
+                      difference(rows[index].lanes[lane], reference) <= noise { index += 1 }
+                let width = index - start
+                guard width >= 2, width <= widthLimit, start >= minimumFrame,
+                      index <= rows.count - minimumFrame else { continue }
+                let before = median(rows[(start - flank)..<start].map { $0.lanes[lane] })
+                let after = median(rows[index..<(index + flank)].map { $0.lanes[lane] })
+                let color = median(rows[start..<index].map { $0.lanes[lane] })
+                guard let strength = twoSidedContrast(of: color, before: before, after: after,
+                                                      minimum: max(6, 2 * noise)) else { continue }
+                lanes[lane].append(Band(center: Double(start + index) / 2, width: width, color: color, strength: strength))
+            }
+        }
+        let tolerance = noise * 1.75
+        var found: [Gap] = []
+        // One lane may be obstructed. A six-lane line always spans lanes
+        // 0...5, 1...6 or 0...6. Fit only small rotations in scan coordinates.
+        for (left, right) in [(0, 6), (0, 5), (1, 6)] {
+            for a in lanes[left] {
+                for b in lanes[right] {
+                    let step = (b.center - a.center) / Double(right - left)
+                    guard abs(step) >= 0.4, abs(step) <= spacing * 0.1 + 0.25,
+                          difference(a.color, b.color) <= tolerance else { continue }
+                    let center = a.center + Double(3 - left) * step
+                    guard !found.contains(where: { abs(Double($0.center) - center) <= 2 }) else { continue }
+                    var support: [Band] = []
+                    for lane in left...right {
+                        let predicted = center + Double(lane - 3) * step
+                        if let hit = lanes[lane].first(where: {
+                            abs($0.center - predicted) <= 1.25 && abs($0.width - a.width) <= 2
+                                && difference($0.color, a.color) <= tolerance
+                        }) { support.append(hit) }
+                    }
+                    guard support.count >= 6 else { continue }
+                    let color = median(support.map(\.color))
+                    let width = Int(percentile(support.map { Double($0.width) }, 0.5))
+                    let start = Int((center - Double(width) / 2).rounded())
+                    let strength = percentile(support.map(\.strength), 0.5)
+                    let quality = Double(support.count) / 7 * (0.5 + 0.5 * min(1, strength / 24))
+                        * (1 - 0.5 * Double(width) / Double(maximumWidth))
+                    let edge = margin.map { max(0, 1 - difference($0, color) / tolerance) } ?? 0
+                    found.append(Gap(start: start, end: start + width, color: color, quality: quality,
+                                     edgeSupport: edge, strong: true, slope: step / spacing))
+                }
+            }
+        }
+        return found
     }
 
     private static func difference(_ lhs: Color, _ rhs: Color) -> Double {

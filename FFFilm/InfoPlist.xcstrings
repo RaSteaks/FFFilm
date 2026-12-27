@@ -54,13 +54,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use the camera to preview negatives as positives after sampling the film base."
+            "value" : "Use the camera to take film-style photos and preview negatives."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用相机拍摄负片，选取片基后实时预览正片效果。"
+            "value" : "使用摄像头拍摄胶片模拟照片和预览负片。"
           }
         }
       }
@@ -83,13 +83,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Save positive film images to your photo library."
+            "value" : "Save film photos, selected extra versions and converted negatives to Photos."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将转换后的胶片正片保存到您的相册。"
+            "value" : "将胶片成片、选择另存的版本和负片转换结果添加到系统相册。"
           }
         }
       }

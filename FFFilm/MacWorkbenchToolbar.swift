@@ -32,14 +32,10 @@ struct MacWorkbenchToolbar: ToolbarContent {
                 Button {
                     store.addCurrentToSummary()
                 } label: {
-                    Label {
-                        Text(store.addLabel)
-                        Text("\(store.summary.entries.count)").monospacedDigit().foregroundStyle(.secondary)
-                    } icon: {
-                        Image(systemName: "plus")
-                    }
+                    Label(store.addLabel, systemImage: "plus")
                 }
                 .help(Text("Add setup to summary (⇧⌘P)"))
+                .accessibilityValue(Text(AppText.summaryCount(store.summary.entries.count)))
                 .keyboardShortcut("p", modifiers: [.command, .shift])
                 .disabled(!store.canShareRecording)
                 .accessibilityIdentifier("summary-add")
@@ -75,9 +71,10 @@ struct MacWorkbenchToolbar: ToolbarContent {
             if store.activeView != .film {
                 Menu {
                     if store.activeView == .rate {
+                        // A configuration link includes hours even on the single-card page.
                         Button("nav.copyLink", systemImage: "link") {
                             PlatformClipboard.copy(store.configurationText)
-                        }.disabled(!store.canShareRecording)
+                        }.disabled(!store.canShareRecording || store.durationDraftPending)
                     }
                     Button("nav.reset", systemImage: "arrow.counterclockwise") {
                         store.resetActiveView()

@@ -8,9 +8,9 @@
     <!-- Keep iOS-only privacy keys here: conditional generated-plist settings
          also emit empty values into the macOS bundle. Localize in InfoPlist.xcstrings. -->
     <key>NSCameraUsageDescription</key>
-    <string>Use the camera to preview negatives as positives after sampling the film base.</string>
+    <string>Use the camera to take film-style photos and preview negatives.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>Save positive film images to your photo library.</string>
+    <string>Save film photos, selected extra versions and converted negatives to Photos.</string>
     <!-- Advertise only the formats the negative decoder actually accepts. -->
     <key>CFBundleDocumentTypes</key><array><dict>
         <key>CFBundleTypeName</key><string>Film Image</string>

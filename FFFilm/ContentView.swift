@@ -4,46 +4,140 @@ import SwiftUI
 import UIKit
 #endif
 
+/// SwiftUI may rebuild the root value for a locale or scene change. Keep the
+/// stores window-local and construct each only when its route actually needs it.
+@MainActor private final class WindowWorkspaces {
+    lazy var calculator = CalculatorStore()
+    #if os(iOS)
+    // This flag arbitrates cold URL delivery. Resolving it changes no
+    // visible state and need not rebuild the camera's controls.
+    var awaitingLaunchURL = true
+    lazy var negative: NegativeStore = {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["NEGATIVE_UI_CAMERA"] == "1" {
+            return NegativeStore(camera: NegativeCameraFixture())
+        }
+        #endif
+        return NegativeStore(defaults: .standard)
+    }()
+    #else
+    lazy var film = FilmBatchStore()
+    #endif
+}
+
+#if os(iOS)
+/// TabView builds the tab descriptors up front. Resolve the store inside
+/// the mounted tab so launching Calculate does not construct a second camera.
+private struct NegativeTab: View {
+    let workspaces: WindowWorkspaces
+    var body: some View { NegativePreviewView(store: workspaces.negative) }
+}
+#endif
+
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     // Both calculator tabs share their model, while each page retains its own editor state.
-    @State private var store = CalculatorStore()
+    @State private var workspaces = WindowWorkspaces()
+    private var store: CalculatorStore { workspaces.calculator }
     @State private var showsCameras = false
     @State private var linkedSettings: CaptureSettings?
     @State private var presentsConfiguration = false
     #if os(iOS)
-    @State private var negativeStore: NegativeStore
     @State private var selectedTab: MobileTab = .rate
+    @State private var startPage: CameraHome? = CameraPreferences.shared.home
+    @State private var showsFilmCamera = false
+    @State private var configurationFromCamera = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #else
-    @State private var filmStore = FilmBatchStore()
+    private var filmStore: FilmBatchStore { workspaces.film }
     // Lags activeView by one update, which is what lets body read the direction of travel.
     @State private var previousPage: CalculatorView = .rate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #endif
 
-    init() {
-        #if os(iOS)
-        // Own the workspace before its tab appears so cold-open URLs are not lost.
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["NEGATIVE_UI_CAMERA"] == "1" {
-            _negativeStore = State(initialValue: NegativeStore(camera: NegativeCameraFixture()))
-            return
-        }
-        #endif
-        _negativeStore = State(initialValue: NegativeStore(defaults: .standard))
-        #endif
-    }
-
     var body: some View {
         Group {
             #if os(iOS)
+            mobileWorkspace
+            #else
+            tools
+            #endif
+        }
+        // Present outside the compact tab shell so iPad sheets retain their
+        // native regular-width list/detail presentation and window adaptation.
+        .onOpenURL { url in
+            #if os(iOS)
+            // An explicit incoming document or hand-off takes precedence over
+            // the default homepage, without overwriting the user's preference.
+            let wasCameraHome = startPage == .camera && !workspaces.awaitingLaunchURL
+            workspaces.awaitingLaunchURL = false
+            startPage = .tools
+            #endif
+            if url.scheme?.lowercased() == "fffilm" {
+                linkedSettings = store.configuration(from: url)
+                #if os(iOS)
+                // Wait for the cover to actually dismiss. UIKit cannot present
+                // an alert from the workspace while it still has a presented camera.
+                if showsFilmCamera {
+                    configurationFromCamera = true
+                    showsFilmCamera = false
+                    return
+                }
+                configurationFromCamera = wasCameraHome
+                #endif
+                presentsConfiguration = true
+            } else {
+                #if os(iOS)
+                configurationFromCamera = false
+                showsFilmCamera = false
+                showsCameras = false; selectedTab = .negative
+                workspaces.negative.openExternalFile(url)
+                #endif
+            }
+        }
+        .alert("handoff.configuration", isPresented: $presentsConfiguration) {
+            if let linkedSettings {
+                Button("action.apply") {
+                    store.applyConfiguration(linkedSettings)
+                    #if os(iOS)
+                    configurationFromCamera = false
+                    selectedTab = .rate
+                    #endif
+                    store.setActiveView(.rate)
+                }.accessibilityIdentifier("handoff-apply")
+            }
+            Button("shutter.library.cancel", role: .cancel) {
+                #if os(iOS)
+                if configurationFromCamera {
+                    configurationFromCamera = false
+                    showsFilmCamera = true
+                }
+                #endif
+            }
+        } message: {
+            if let value = linkedSettings {
+                let result = CalculatorEngine(catalog: store.catalog).calculate(settings: value)
+                Text("\(result.camera.name) · \(result.resolution.label) · \(result.codec.name) · \(DisplayFormat.fps(result.captureFps)) fps · \(result.media.label) · \(DisplayFormat.plannedDuration(value.shootHours))")
+            } else { Text("handoff.invalid") }
+        }
+        .tint(Palette.text)
+        .workbenchSwitches()
+        .preferredColorScheme(.dark)
+    }
+
+    private var tools: some View {
+        Group {
+            #if os(iOS)
             mobileTabs
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if !showsFilmCamera { DeliveryNotice(delivery: .shared) }
+                }
                 .sensoryFeedback(.selection, trigger: selectedTab)
                 .onChange(of: selectedTab) { _, tab in
                     switch tab {
                     case .rate: store.setActiveView(.rate)
                     case .shutter: store.setActiveView(.shutter)
-                    case .negative, .settings: store.clearTransientState()
+                    case .negative, .settings, .shoot: store.clearTransientState()
                     }
                 }
             #else
@@ -76,40 +170,14 @@ struct ContentView: View {
             }
             #endif
         }
-        // Present outside the compact tab shell so iPad sheets retain their
-        // native regular-width list/detail presentation and window adaptation.
-        .onOpenURL { url in
-            if url.scheme?.lowercased() == "fffilm" {
-                linkedSettings = store.configuration(from: url)
-                presentsConfiguration = true
-            } else {
-                #if os(iOS)
-                showsCameras = false; selectedTab = .negative
-                negativeStore.openExternalFile(url)
-                #endif
-            }
-        }
-        .alert("handoff.configuration", isPresented: $presentsConfiguration) {
-            if let linkedSettings {
-                Button("action.apply") {
-                    store.applyConfiguration(linkedSettings)
-                    #if os(iOS)
-                    selectedTab = .rate
-                    #endif
-                    store.setActiveView(.rate)
-                }.accessibilityIdentifier("handoff-apply")
-            }
-            Button("shutter.library.cancel", role: .cancel) {}
-        } message: {
-            if let value = linkedSettings {
-                let result = CalculatorEngine(catalog: store.catalog).calculate(settings: value)
-                Text("\(result.camera.name) · \(result.resolution.label) · \(result.codec.name) · \(DisplayFormat.fps(result.captureFps)) fps · \(result.media.label) · \(DisplayFormat.plannedDuration(value.shootHours))")
-            } else { Text("handoff.invalid") }
+        // A window may stay open through midnight or sleep through the date change.
+        // Refreshing preserves a manually extended shoot and a locally viewed archive.
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in store.summary.refreshIfNeeded() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.summary.refreshIfNeeded() }
         }
         .sheet(isPresented: $showsCameras) { CameraLibraryView(store: store) }
         .onChange(of: store.catalogSelection) { _, _ in showsCameras = false }
-        .tint(Palette.text)
-        .preferredColorScheme(.dark)
         // Every add-to-summary control (meter, panel, header, macOS toolbar) shares one confirmation.
         .sensoryFeedback(.success, trigger: store.summaryAdditions)
         .onChange(of: store.summaryAdditions) { _, _ in
@@ -149,11 +217,50 @@ struct ContentView: View {
 
     #if os(iOS)
     private enum MobileTab: Hashable {
-        case rate, shutter, negative, settings
+        case rate, shutter, shoot, negative, settings
+    }
+
+    private var mobileWorkspace: some View {
+        Group {
+            switch startPage {
+            case nil:
+                CameraHomeChoice { home in
+                    CameraPreferences.shared.home = home
+                    workspaces.awaitingLaunchURL = false
+                    startPage = home
+                }
+            case .camera:
+                // Draw the finder controls immediately. Give a cold-open URL
+                // first refusal before requesting the sensor or its permission.
+                FilmCameraView(onReturn: { startPage = .tools }, confirmLaunch: workspaces.awaitingLaunchURL ? {
+                    guard startPage == .camera else { return false }
+                    workspaces.awaitingLaunchURL = false
+                    return true
+                } : nil)
+            case .tools:
+                tools
+            }
+        }
+        .onChange(of: startPage != .camera && scenePhase == .active, initial: true) { _, active in
+            // Camera home waits for a picture. Other routes, including
+            // incoming links, refresh after the window becomes active.
+            if active { _ = FFFilmShortcuts.launchRefresh }
+        }
+        .fullScreenCover(isPresented: $showsFilmCamera, onDismiss: {
+            if configurationFromCamera { presentsConfiguration = true }
+        }) {
+            FilmCameraView()
+                .preferredColorScheme(.dark)
+        }
     }
 
     private var mobileTabs: some View {
-        TabView(selection: $selectedTab) {
+        // "Shoot" presents a cover and preserves the current tool. Coming
+        // from camera home creates these tabs for the first time on Calculate.
+        TabView(selection: Binding(get: { selectedTab }, set: { target in
+            if target == .shoot { showsFilmCamera = true }
+            else { selectedTab = target }
+        })) {
             Tab("nav.calculate", systemImage: "plus.forwardslash.minus", value: MobileTab.rate) {
                 CalculatorWorkbench(store: store, view: .rate, showsCameras: $showsCameras)
                     .environment(\.horizontalSizeClass, horizontalSizeClass)
@@ -166,9 +273,14 @@ struct ContentView: View {
             }
             .accessibilityIdentifier("tab-shutter")
 
+            Tab("camera.shoot", systemImage: "camera.fill", value: MobileTab.shoot) {
+                Color.clear
+            }
+            .accessibilityIdentifier("tab-shoot")
+
             // Negative preview is a separate iOS workspace; calculator state stays untouched.
             Tab("negative.title", systemImage: "camera.filters", value: MobileTab.negative) {
-                NegativePreviewView(store: negativeStore)
+                NegativeTab(workspaces: workspaces)
                     .environment(\.horizontalSizeClass, horizontalSizeClass)
             }
             .accessibilityIdentifier("tab-negative")
@@ -195,9 +307,11 @@ struct ContentView: View {
 private struct CalculatorWorkbench: View {
     let store: CalculatorStore
     let view: CalculatorView
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var showsCameras: Bool
     // Owned here rather than by the meter or panel, which swap when a phone rotates.
     @State private var showsSummary = false
+    @State private var shutterReadoutAboveViewport = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -208,17 +322,22 @@ private struct CalculatorWorkbench: View {
             let maximumWidth = Layout.maximumContentWidth
             #endif
             let contentWidth = min(max(0, geometry.size.width - Layout.pageGutter * 2), maximumWidth)
-            // A 55% form panel needs roughly 486pt for its native pickers.
-            let isWide = contentWidth >= Layout.wideContentThreshold
             #if os(iOS)
-            // iPad can split SHUTTER; iPhone keeps its original stacked layout.
-            let shutterWide = isPad && isWide
+            let isWide = contentWidth >= Layout.wideContentThreshold && !dynamicTypeSize.isAccessibilitySize
+            // A single column of shutter fields takes less width than the
+            // recording format grid. Keep light controls beside the growing
+            // result on portrait iPads, even with technical details expanded.
+            let shutterWide = isPad && contentWidth >= 760 && !dynamicTypeSize.isAccessibilitySize
             #else
+            // The minimum Mac window still fits both panels with compact
+            // format rows. Keep the estimate visible beside the duration.
+            let isWide = true
             let shutterWide = false
             #endif
             #if os(iOS)
-            // Portrait phones pin the RATE answer in the thumb zone above the tab bar.
-            let usesMeter = geometry.size.width < 600 && !isWide
+            // At accessibility sizes a pinned action row can push the answer
+            // offscreen and leave too little space to scroll the controls.
+            let usesMeter = !isPad && geometry.size.width < 600 && !dynamicTypeSize.isAccessibilitySize
             #else
             let usesMeter = false
             #endif
@@ -231,10 +350,15 @@ private struct CalculatorWorkbench: View {
                                     isWide: isWide,
                                     shutterWide: shutterWide,
                                     usesMeter: usesMeter)
+                    #if os(iOS)
+                    // Only the backdrop should extend under the status bar.
+                    // These scrolling forms have no navigation bar to mask it.
+                    .clipped()
+                    #endif
             }
         }
         .sheet(isPresented: $showsSummary, onDismiss: {
-            store.summary.refresh(returnToOpenDay: true)
+            store.summary.refreshIfNeeded(returnToOpenDay: true)
         }) {
             SummarySheet(store: store)
         }
@@ -260,7 +384,8 @@ private struct CalculatorWorkbench: View {
                                      isWide: isWide,
                                      usesMeter: usesMeter)
                         } else {
-                            ShutterView(store: store, isWide: shutterWide, scrollProxy: proxy)
+                            ShutterView(store: store, isWide: shutterWide, scrollProxy: proxy,
+                                        readoutAboveViewport: $shutterReadoutAboveViewport)
                         }
 
                         // Shutter results carry their own model limits; recording provenance
@@ -299,6 +424,15 @@ private struct CalculatorWorkbench: View {
                         } else {
                             UnavailableRecordingResult(showsSummary: $showsSummary)
                         }
+                    } else if usesMeter && view == .shutter && shutterReadoutAboveViewport {
+                        Button { proxy.scrollTo(CalculatorView.shutter, anchor: .top) } label: {
+                            ShutterQuickResult(store: store)
+                        }
+                        .buttonStyle(WorkbenchPressStyle())
+                        .accessibilityIdentifier("shutter-live-result")
+                        .accessibilityHint(Text("shutter.live.return"))
+                        .padding(.horizontal, Layout.pageGutter)
+                        .padding(.vertical, 6)
                     }
                 }
                 #endif
@@ -312,13 +446,15 @@ private struct HeaderView: View {
     let view: CalculatorView
     let availableWidth: CGFloat
     @AppStorage(StorageUnit.preferenceKey) private var unit: StorageUnit = .decimal
+    @State private var showsAlbum = false
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var usesCompactLayout: Bool {
         #if os(iOS)
-        horizontalSizeClass == .compact || availableWidth < 640
+        horizontalSizeClass == .compact || availableWidth < 640 || dynamicTypeSize.isAccessibilitySize
         #else
         false
         #endif
@@ -333,6 +469,17 @@ private struct HeaderView: View {
         }
         .padding(usesCompactLayout ? 12 : 14)
         .workbenchSurface(cornerRadius: 16)
+        .sheet(isPresented: $showsAlbum) {
+            NavigationStack {
+                CameraAlbumView(delivery: .shared)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("negative.done") { showsAlbum = false }
+                                .accessibilityIdentifier("camera-sheet-done")
+                        }
+                    }
+            }
+        }
         .onDisappear {
             copyResetTask?.cancel()
             copied = false
@@ -350,6 +497,12 @@ private struct HeaderView: View {
     @ViewBuilder
     private var actions: some View {
         HStack(spacing: 7) {
+            // Review previous shoots from Tools without opening a capture
+            // session or prompting for camera access.
+            Button { showsAlbum = true } label: {
+                actionLabel("camera.album", systemImage: "photo.stack")
+            }
+            .accessibilityIdentifier("tools-album")
             if view == .rate {
                 // Compact layouts add from the result itself (meter or panel), next to the answer.
                 if !usesCompactLayout {
@@ -358,15 +511,17 @@ private struct HeaderView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Label(store.addLabel, systemImage: "plus")
-                            Text("\(store.summary.entries.count)")
-                                .monospacedDigit()
-                                .foregroundStyle(Palette.muted)
+                            if !store.summary.entries.isEmpty {
+                                Text(verbatim: AppText.summaryCount(store.summary.entries.count))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Palette.muted)
+                            }
                         }
                         .fixedSize(horizontal: true, vertical: false)
                         .frame(minWidth: 44, minHeight: 44)
                     }
                     .accessibilityLabel(Text(store.addLabel))
-                    .accessibilityValue("\(store.summary.entries.count)")
+                    .accessibilityValue(Text(AppText.summaryCount(store.summary.entries.count)))
                     .disabled(!store.canShareRecording)
                     .accessibilityIdentifier("summary-add-header")
                     .accessibilityHint(Text("summary.addHint"))
@@ -517,10 +672,8 @@ private struct RateView: View {
                 // Field labels explain the task visually; keep extra guidance available to VoiceOver.
                 .accessibilityHint(Text(store.recordingTask.hint))
             }
-            if store.needsCadenceReview {
-                Button { store.needsCadenceReview = false } label: {
-                    Text("rate.confirmFPS") + Text(verbatim: " · \(DisplayFormat.fps(store.settings.sensorFps)) fps")
-                }
+            if !usesMeter || !store.calculation.hasEstimate, let requested = store.requestedCaptureFps {
+                CadenceConfirmation(store: store, requested: requested)
             }
             QuickStartView(store: store, showsCameras: $showsCameras)
             // Controls keep one layout identity whether or not the meter is used, so rotating
@@ -530,13 +683,32 @@ private struct RateView: View {
                 if usesMeter {
                     Color.clear.frame(height: 0)
                 } else if store.calculation.hasEstimate {
-                    RateResults(store: store, showsSummary: $showsSummary)
+                    RateResults(store: store, showsSummary: $showsSummary,
+                                narrowColumn: isWide && contentWidth < Layout.wideContentThreshold)
                         .accessibilitySortPriority(isWide ? 0 : 1)
                 } else {
                     UnavailableRecordingResult(showsSummary: $showsSummary)
                 }
             }
         }
+    }
+}
+
+private struct CadenceConfirmation: View {
+    let store: CalculatorStore
+    let requested: Double
+
+    var body: some View {
+        Button { store.confirmCadence() } label: {
+            VStack(spacing: 2) {
+                Text("rate.confirmFPS").font(.caption2)
+                Text(verbatim: "\(DisplayFormat.fps(requested)) → \(DisplayFormat.fps(store.calculation.captureFps)) fps")
+                    .font(.system(.footnote, design: .monospaced, weight: .semibold))
+            }
+            .frame(minHeight: Layout.controlHeight)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("capture-confirm-fps")
     }
 }
 
@@ -556,9 +728,8 @@ private struct CaptureControls: View {
     let availableWidth: CGFloat
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var durationInitialized = false
     #if os(iOS)
-    // The wheel position is editor state: an invalid total survives task and tab switches.
+    @State private var durationInitialized = false
     @State private var wheel = DurationComponents(hours: CaptureSettings.default.shootHours)
     @State private var quickDurationTaps = 0
     @State private var menuPicks = 0
@@ -566,11 +737,10 @@ private struct CaptureControls: View {
     @ScaledMetric(relativeTo: .title2) private var wheelHeight: CGFloat = 116
     #else
     @FocusState private var durationFocused: Bool
-    @State private var durationDraft = ""
-    @State private var durationError: String?
-    private var durationPending: Bool {
-        get { store.durationDraftPending }
-        nonmutating set { store.durationDraftPending = newValue }
+    private var durationDraft: Binding<String> {
+        Binding(get: {
+            store.durationDraft ?? store.settings.shootHours.formatted(.number.grouping(.never).precision(.fractionLength(0...12)))
+        }, set: store.editDuration)
     }
     #endif
 
@@ -603,45 +773,38 @@ private struct CaptureControls: View {
         .accessibilityIdentifier("capture-controls")
         #if os(iOS)
         .sensoryFeedback(.selection, trigger: menuPicks)
-        #endif
         .onAppear {
-            // Seed once: an unfinished duration must survive returning from another tab.
             guard !durationInitialized else { return }
-            #if os(iOS)
             wheel = DurationComponents(hours: store.settings.shootHours)
-            #else
-            durationDraft = store.settings.shootHours.formatted(.number.grouping(.never).precision(.fractionLength(0...12)))
-            #endif
             durationInitialized = true
         }
-        #if os(macOS)
+        .onChange(of: store.settings.shootHours) { _, value in
+            let stored = DurationComponents(hours: value)
+            if stored.totalSeconds != wheel.totalSeconds { wheel = stored }
+        }
+        #else
         // Leaving a tab dismisses editing without discarding an unfinished duration.
         .onDisappear { durationFocused = false }
         .onChange(of: store.recordingTask) { _, _ in
             // Commit valid edits before hiding the field; invalid drafts remain available on return.
-            commitDurationDraft()
+            store.commitDurationDraft()
             durationFocused = false
         }
-        // Revalidate only the message; preserve the draft and its commit state.
-        .onChange(of: AppLanguagePreference.shared.language) { _, _ in
-            if durationError != nil { validateDuration(durationDraft) }
-        }
         #endif
-        .onChange(of: store.settings.shootHours) { _, value in
-            #if os(iOS)
-            // Presets, reset and undo move the wheel; a total the wheel just committed already matches.
-            let stored = DurationComponents(hours: value)
-            if stored.totalSeconds != wheel.totalSeconds { wheel = stored }
-            #else
-            durationDraft = value.formatted(.number.grouping(.never).precision(.fractionLength(0...12)))
-            durationError = nil
-            durationPending = false
-            #endif
-        }
     }
 
     @ViewBuilder
     private var formatFields: some View {
+        #if os(macOS)
+        if availableWidth < 480 {
+            // Keep long raster names out of a half-width native menu.
+            HStack { cameraField; modeField }
+            resolutionField
+            HStack { codecField; cadenceField }
+        } else {
+            formatGrid
+        }
+        #else
         if usesCompactLayout {
             VStack(spacing: 4) {
                 cameraField
@@ -651,13 +814,18 @@ private struct CaptureControls: View {
                 cadenceField
             }
         } else {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                cameraField
-                modeField
-                resolutionField
-                codecField
-                cadenceField
-            }
+            formatGrid
+        }
+        #endif
+    }
+
+    private var formatGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
+            cameraField
+            modeField
+            resolutionField
+            codecField
+            cadenceField
         }
     }
 
@@ -682,8 +850,7 @@ private struct CaptureControls: View {
         FieldCard(store.currentCamera.isStandaloneProRes ? "field.source" : "field.camera") {
             Picker("field.camera", selection: Binding(get: { store.settings.cameraId }, set: store.selectCamera)) {
                 ForEach(CameraManufacturer.allCases, id: \.self) { manufacturer in
-                    let items = store.sortedCameras.filter { $0.manufacturer == manufacturer }
-                    if !items.isEmpty {
+                    if let items = store.camerasByManufacturer[manufacturer] {
                         Section(manufacturer.rawValue) {
                             ForEach(items) { camera in
                                 Text(verbatim: camera.name).tag(camera.id)
@@ -862,100 +1029,50 @@ private struct CaptureControls: View {
         VStack(alignment: .leading, spacing: 4) {
             FieldCard("field.duration") {
                 HStack(spacing: 8) {
-                    TextField("duration.placeholder", text: $durationDraft)
+                    TextField("duration.placeholder", text: durationDraft)
                         .workbenchNumberStyle()
                         .focused($durationFocused)
                         .frame(maxWidth: .infinity, minHeight: Layout.controlHeight)
-                        .onChange(of: durationDraft) { _, newValue in
-                            validateDuration(newValue)
-                        }
                         .onSubmit {
-                            commitDurationDraft()
+                            store.commitDurationDraft()
                             durationFocused = false
                         }
                         .onChange(of: durationFocused) { _, focused in
                             // Losing focus with a valid draft commits it.
-                            if !focused { commitDurationDraft() }
+                            if !focused { store.commitDurationDraft() }
                         }
                         .accessibilityLabel(Text("field.duration"))
                         .accessibilityHint(Text("duration.actualHint"))
                         .accessibilityIdentifier("capture-duration")
-                    Text("h")
+                    Text("duration.inputFormat")
+                        .font(.caption)
                         .foregroundStyle(Palette.muted)
-                    Stepper("duration.stepper", value: durationBinding, in: 0.25 ... 24, step: 0.25)
+                    Stepper("duration.stepper", value: durationBinding, in: CaptureSettings.shootHoursRange, step: 0.25)
                         .labelsHidden()
                         .frame(minWidth: Layout.controlHeight, minHeight: Layout.controlHeight)
+                        .accessibilityValue(Text(verbatim: DisplayFormat.plannedDuration(durationBinding.wrappedValue)))
                         .accessibilityIdentifier("duration-stepper")
                 }
             }
 
-            if let durationError {
-                Label(durationError, systemImage: "exclamationmark.circle")
+            if let text = store.durationDraft, store.parsedDurationDraft == nil {
+                Label(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "duration.empty" : "duration.invalid",
+                      systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("duration-error")
             }
-            if durationPending {
-                Label("duration.pending", systemImage: "clock")
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("duration-pending")
-            }
-
             quickDurations
         }
         .id("capture-duration-field")
     }
 
     private var durationBinding: Binding<Double> {
-        Binding(
-            get: { store.settings.shootHours },
-            set: { newValue in
-                durationDraft = DisplayFormat.number(newValue, decimals: 2)
-                durationError = nil
-                durationPending = false
-                store.setShootHours(newValue)
-            }
-        )
-    }
-
-    private func validateDuration(_ text: String) {
-        // Typing only validates: intermediate drafts ("2", "2.") never touch the
-        // plan, so a half-typed decimal cannot clobber the field mid-edit.
-        guard let value = parsedDuration(text) else {
-            durationError = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? AppText.resolve("duration.empty", defaultValue: "Enter the actual recording time.", comment: "Empty recording-duration validation.")
-                : AppText.resolve("duration.invalid", defaultValue: "Enter a duration up to 24 hours.", comment: "Recording-duration validation range.")
-            durationPending = true
-            return
-        }
-        durationError = nil
-        // A valid draft stays uncommitted until submit or focus loss.
-        durationPending = abs(value - store.settings.shootHours) > 1e-12
-    }
-
-    private func parsedDuration(_ text: String) -> Double? {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
-        guard !normalized.isEmpty, let value = Double(normalized),
-              value.isFinite, CaptureSettings.shootHoursRange.contains(value) else { return nil }
-        return value
-    }
-
-    private func commitDurationDraft() {
-        // Invalid or empty drafts stay visible with their inline error; the plan
-        // keeps the last valid calculation instead of being silently corrected.
-        guard let value = parsedDuration(durationDraft) else { return }
-        durationDraft = value.formatted(.number.grouping(.never).precision(.fractionLength(0...12)))
-        durationError = nil
-        durationPending = false
-        store.setShootHours(value)
+        Binding(get: { store.parsedDurationDraft ?? store.settings.shootHours },
+                set: { store.setShootHours($0, preservingFormat: true) })
     }
 
     private func applyQuickDuration(_ hours: Double) {
-        durationDraft = hours.formatted(.number.grouping(.never).precision(.fractionLength(0...12)))
-        durationError = nil
-        durationPending = false
         store.setShootHours(hours)
     }
     #endif
@@ -986,7 +1103,9 @@ private struct RateResults: View {
     @AppStorage(StorageUnit.preferenceKey) private var unit: StorageUnit = .decimal
     let store: CalculatorStore
     @Binding var showsSummary: Bool
+    let narrowColumn: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var usesCompactLayout: Bool {
         #if os(iOS)
@@ -997,9 +1116,10 @@ private struct RateResults: View {
     }
 
     var body: some View {
-        // `store.calculation` is computed, so binding it once stops this body and
-        // the trailing modifiers from re-running the engine on every read.
         let result = store.calculation
+        let actions = narrowColumn || dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
         return VStack(alignment: .leading, spacing: usesCompactLayout ? 12 : 16) {
             // The answer to the selected question is primary; rate remains a shared reference.
             VStack(alignment: .leading, spacing: 6) {
@@ -1008,7 +1128,7 @@ private struct RateResults: View {
                     .foregroundStyle(Palette.muted)
                 Text(store.recordingTask == .capacity
                      ? DisplayFormat.compactStorage(result.dayTotalGb, unit: unit)
-                     : DisplayFormat.duration(result.captureRuntimeHours))
+                     : DisplayFormat.cardRuntime(result.captureRuntimeHours))
                     .font(.system(size: usesCompactLayout ? 38 : 46, weight: .light, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -1018,6 +1138,17 @@ private struct RateResults: View {
             .accessibilityIdentifier(store.recordingTask == .capacity ? "plan-capacity-output" : "card-runtime-output")
 
             if store.recordingTask == .capacity {
+                #if os(macOS)
+                if store.durationDraftPending {
+                    Label("duration.pending", systemImage: "clock")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("duration-pending")
+                }
+                #endif
+                if result.requiredCards > 1 {
+                    Label(AppText.cardChanges(result.requiredCards - 1), systemImage: "exclamationmark.triangle")
+                }
                 planningRow(title: "field.duration",
                             value: DisplayFormat.plannedDuration(store.settings.shootHours),
                             valueIdentifier: "record-time-output")
@@ -1026,32 +1157,32 @@ private struct RateResults: View {
                             value: DisplayFormat.compactStorage(result.media.capacityGb, unit: unit),
                             detail: result.media.label)
             }
-            Text(result.rateBasis).font(.caption).foregroundStyle(Palette.muted)
+            Text(verbatim: "\(DisplayFormat.fps(result.captureFps)) fps · \(result.rateBasis)")
+                .font(.caption).foregroundStyle(Palette.muted)
             planningRow(title: "recording.hourlyData",
-                        value: "\(DisplayFormat.number(unit.converted(decimalGB: result.sensorGbPerHour))) \(unit.symbol)/h",
+                        value: "\(DisplayFormat.hourlyRate(result.sensorGbPerHour, unit: unit)) \(unit.symbol)/h",
                         detail: "\(DisplayFormat.number(result.sensorMbps)) Mb/s")
             if !store.summary.entries.isEmpty {
-                planningRow(title: "summary.total",
-                            value: DisplayFormat.compactStorage(store.summaryTotalGb, unit: unit),
+                planningRow(title: store.summary.estimatedCount == store.summary.entries.count ? "summary.total" : "summary.title",
+                            value: AppText.summaryAmount(store.summary, unit: unit),
                             detail: AppText.summaryCount(store.summary.entries.count))
                     .accessibilityIdentifier("summary-total")
             }
 
-            HStack(spacing: 8) {
+            actions {
                 Button {
                     store.addCurrentToSummary()
                 } label: {
-                    Label {
-                        Text(store.addLabel)
-                        Text("\(store.summary.entries.count)")
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.muted)
-                    } icon: {
-                        Image(systemName: "plus")
+                    if dynamicTypeSize.isAccessibilitySize {
+                        Label("summary.add", systemImage: "plus")
+                    } else {
+                        Label(store.addLabel, systemImage: "plus")
                     }
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel(Text(store.addLabel))
                 .accessibilityHint(Text("summary.addHint"))
+                .accessibilityValue(Text(AppText.summaryCount(store.summary.entries.count)))
                 .disabled(!store.canShareRecording)
                 .accessibilityIdentifier("summary-add")
 
@@ -1061,7 +1192,7 @@ private struct RateResults: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.system(size: 12, weight: .medium, design: .monospaced))
+        .font(dynamicTypeSize.isAccessibilitySize ? .footnote : .system(size: 12, weight: .medium, design: .monospaced))
         .padding(usesCompactLayout ? 14 : 18)
         .workbenchSurface(cornerRadius: 18)
         .accessibilityElement(children: .contain)
@@ -1072,24 +1203,30 @@ private struct RateResults: View {
 
     private func planningRow(title: LocalizedStringKey, value: String, detail: String? = nil,
                              valueIdentifier: String = "") -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        return layout {
             Text(title)
                 .font(.system(.caption, weight: .semibold))
                 .foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 2) {
+            if !stacked { Spacer(minLength: 8) }
+            VStack(alignment: stacked ? .leading : .trailing, spacing: 2) {
                 // The value carries the identifier so it reads as the value, not the row title.
                 Text(value)
                     .font(.system(.body, design: .monospaced))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
                     .accessibilityIdentifier(valueIdentifier)
                 // Secondary text is optional when the row label already explains the value.
                 if let detail {
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(Palette.muted)
-                        .multilineTextAlignment(.trailing)
+                        .multilineTextAlignment(stacked ? .leading : .trailing)
                 }
             }
         }
@@ -1109,13 +1246,18 @@ private struct RateMeter: View {
     var body: some View {
         let result = store.calculation
         let capacity = store.recordingTask == .capacity
-        let rate = "\(DisplayFormat.number(unit.converted(decimalGB: result.sensorGbPerHour))) \(unit.symbol)/h"
+        let rate = "\(DisplayFormat.hourlyRate(result.sensorGbPerHour, unit: unit)) \(unit.symbol)/h"
+        let spansDays = !capacity && result.captureRuntimeHours >= 24
         let count = store.summary.entries.count
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(store.recordingTask.label)
+                Text(verbatim: "\(AppText.resource(store.recordingTask.label)) · \(DisplayFormat.fps(result.captureFps)) fps")
                     .font(.caption)
                     .foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityLabel(Text(store.recordingTask.label))
+                    .accessibilityValue("\(DisplayFormat.fps(result.captureFps)) fps")
                 Spacer(minLength: 8)
                 Text(verbatim: "\(rate) · \(DisplayFormat.number(result.sensorMbps)) Mb/s")
                     .font(.system(.caption, design: .monospaced))
@@ -1126,36 +1268,44 @@ private struct RateMeter: View {
             }
             HStack(alignment: .center, spacing: 10) {
                 Text(capacity ? DisplayFormat.compactStorage(result.dayTotalGb, unit: unit)
-                              : DisplayFormat.duration(result.captureRuntimeHours))
-                    .font(.system(size: 34, weight: .light, design: .monospaced))
+                              : DisplayFormat.cardRuntime(result.captureRuntimeHours))
+                    .font(.system(size: spansDays ? 28 : 34, weight: .light, design: .monospaced))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .contentTransition(.numericText())
                     .accessibilityIdentifier(capacity ? "plan-capacity-output" : "card-runtime-output")
                 Spacer(minLength: 8)
-                Button {
-                    store.addCurrentToSummary()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                        Text(store.addLabel)
-                        if count > 0 {
-                            Text(verbatim: "\(count)")
-                                .monospacedDigit()
-                                .foregroundStyle(Palette.muted)
-                                .contentTransition(.numericText())
+                if let requested = store.requestedCaptureFps {
+                    // The format banner can be far above the card picker on a phone.
+                    CadenceConfirmation(store: store, requested: requested)
+                } else {
+                    Button {
+                        store.addCurrentToSummary()
+                    } label: {
+                        // A growing count must never squeeze the storage unit off
+                        // a small phone. The summary link below already owns it.
+                        VStack(spacing: 2) {
+                            Label("summary.add", systemImage: "plus")
+                            Text(verbatim: capacity ? DisplayFormat.plannedDuration(store.settings.shootHours) : result.media.label)
+                                .font(.caption.monospacedDigit())
                         }
+                        .font(.system(.footnote, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(minHeight: Layout.controlHeight)
                     }
-                    .font(.system(.footnote, weight: .semibold))
-                    .lineLimit(1)
-                    .frame(minHeight: Layout.controlHeight)
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(Text(store.addLabel))
+                    .accessibilityValue(Text(AppText.summaryCount(count)))
+                    .accessibilityHint(Text("summary.addHint"))
+                    .disabled(!store.canShareRecording)
+                    .accessibilityIdentifier("summary-add")
                 }
-                .buttonStyle(.bordered)
-                .fixedSize()
-                .accessibilityHint(Text("summary.addHint"))
-                .disabled(!store.canShareRecording)
-                .accessibilityIdentifier("summary-add")
+            }
+            if capacity && result.requiredCards > 1 {
+                Label(AppText.cardChanges(result.requiredCards - 1), systemImage: "exclamationmark.triangle")
+                    .font(.caption)
             }
             Text(result.rateBasis).font(.caption2).foregroundStyle(Palette.muted)
             // How the answer is derived: planned time × rate, or card capacity ÷ rate.
@@ -1167,7 +1317,9 @@ private struct RateMeter: View {
                 } else {
                     Text(verbatim: result.media.label)
                     if let minutes = result.referenceCardMinutes {
-                        Text(verbatim: "· \(DisplayFormat.number(minutes, decimals: 0)) min @ 24 fps")
+                        let reference = "\(DisplayFormat.number(minutes, decimals: 0)) min"
+                        let scale = result.captureFps == 24 ? "" : " × 24/\(DisplayFormat.fps(result.captureFps))"
+                        Text(verbatim: "· \(reference)\(scale)")
                     } else {
                         Text(verbatim: "÷ \(rate)")
                     }
@@ -1176,8 +1328,9 @@ private struct RateMeter: View {
                 Group {
                     Button { showsSummary = true } label: {
                         HStack(spacing: 4) {
-                            Text(verbatim: count == 0 ? AppText.key("summary.view") : AppText.summaryLine(count: count,
-                                                               total: DisplayFormat.compactStorage(store.summaryTotalGb, unit: unit)))
+                            Text(verbatim: summaryButtonTitle)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.trailing)
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
                         }
@@ -1205,6 +1358,15 @@ private struct RateMeter: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("rate-results")
     }
+
+    private var summaryButtonTitle: String {
+        let count = store.summary.entries.count
+        guard count > 0 else { return AppText.key("summary.view") }
+        let amount = AppText.summaryAmount(store.summary, unit: unit)
+        // Keep the amount with its unit when the summary wraps on a small screen.
+        guard store.summary.estimatedCount == count else { return amount }
+        return AppText.summaryLine(count: count, total: amount.replacingOccurrences(of: " ", with: "\u{00a0}"))
+    }
 }
 #endif
 
@@ -1216,7 +1378,7 @@ private struct SummarySheet: View {
     let store: CalculatorStore
     @State private var projectName = ""
     @State private var createsDay = false
-    @State private var confirmsClear = false
+    @State private var dayToClear: UUID?
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
 
@@ -1228,8 +1390,27 @@ private struct SummarySheet: View {
         #endif
     }
 
+    private var copyButton: some View {
+        Button {
+            PlatformClipboard.copy(store.readableSummary(storageUnit: unit))
+            copied = true
+            copyResetTask?.cancel()
+            copyResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.2))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Label(copied ? "nav.copied" : "summary.copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+        }
+        .disabled(store.summary.entries.isEmpty)
+        .accessibilityIdentifier("summary-copy")
+    }
+
     var body: some View {
         let items = store.summaryItems
+        let entries = store.summary.entries
+        let displayUnit = store.summary.activeDay.archivedUnit ?? unit
         NavigationStack {
             List {
                 Section {
@@ -1243,11 +1424,26 @@ private struct SummarySheet: View {
                     .disabled(store.summary.activeDay.archivedUnit != nil)
                     .onChange(of: store.summary.activeDay, initial: true) { _, day in projectName = day.project }
                     Button("summary.newDay") { createsDay = true }
-                    ForEach(store.summary.entries.filter { $0.snapshot == nil }) { entry in
-                        Text("\(entry.settings.cameraId) · \(AppText.key("rate.unknown"))")
+                    ForEach(entries.filter { $0.snapshot == nil }) { entry in
+                        let details = AppText.unavailableSummaryDetails(entry)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: details).fixedSize(horizontal: false, vertical: true)
+                                Text("rate.unknown").font(.caption)
+                            }
+                            Spacer()
+                            if store.summary.activeDay.archivedUnit == nil {
+                                Button(role: .destructive) { store.removeSummaryEntry(id: entry.id) } label: {
+                                    Label("summary.remove", systemImage: "trash").labelStyle(.iconOnly)
+                                        .frame(minWidth: Layout.controlHeight, minHeight: Layout.controlHeight)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityValue(Text(verbatim: details))
+                            }
+                        }
                     }
                 }
-                if items.isEmpty {
+                if entries.isEmpty {
                     ContentUnavailableView {
                         Label("summary.empty", systemImage: "sum")
                     } description: {
@@ -1255,12 +1451,32 @@ private struct SummarySheet: View {
                     }
                 } else {
                     Section {
-                        LabeledContent("summary.total",
-                                       value: DisplayFormat.compactStorage(store.summaryTotalGb, unit: store.summary.activeDay.archivedUnit ?? unit))
-                            .font(.headline.monospacedDigit())
+                        Group {
+                            if items.count == entries.count {
+                                LabeledContent("summary.total", value: AppText.summaryAmount(store.summary, unit: displayUnit))
+                            } else {
+                                Label(AppText.summaryAmount(store.summary, unit: displayUnit), systemImage: "exclamationmark.triangle")
+                            }
+                        }.font(.headline.monospacedDigit())
                             .accessibilityIdentifier("summary-sheet-total")
+                        if let backup = store.summary.dailyBackup {
+                            LabeledContent("summary.firstDestination", value: DisplayFormat.compactStorage(backup.firstGb, unit: displayUnit))
+                            LabeledContent("plan.allCopies", value: DisplayFormat.compactStorage(backup.allGb, unit: displayUnit))
+                            if store.summary.activeDay.archivedUnit == nil,
+                               let warning = store.destinationWarning(requiredGb: backup.firstGb, unit: displayUnit) {
+                                Label(warning, systemImage: "exclamationmark.triangle")
+                            }
+                        } else {
+                            Text("summary.backupUnavailable").font(.caption)
+                        }
+                        #if os(macOS)
+                        // AppKit sheets omit primaryAction items. Keep the copy
+                        // action beside the totals, including for archived days.
+                        copyButton.buttonStyle(.bordered)
+                        #endif
                     } footer: {
-                        Text(verbatim: AppText.summaryCount(items.count))
+                        Text(verbatim: AppText.summaryCount(entries.count))
+                            .accessibilityIdentifier("summary-sheet-count")
                     }
                     Section {
                         ForEach(items) { item in
@@ -1275,37 +1491,27 @@ private struct SummarySheet: View {
                     Button("nav.done") { dismiss() }
                         .accessibilityIdentifier("summary-done")
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        PlatformClipboard.copy(store.readableSummary(storageUnit: unit))
-                        copied = true
-                        copyResetTask?.cancel()
-                        copyResetTask = Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(1.2))
-                            guard !Task.isCancelled else { return }
-                            copied = false
-                        }
-                    } label: {
-                        Label(copied ? "nav.copied" : "summary.copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                    }
-                    .disabled(items.isEmpty)
-                    .accessibilityIdentifier("summary-copy")
-                }
+                #if os(iOS)
+                ToolbarItem(placement: .primaryAction) { copyButton }
+                #endif
                 // Keep the destructive action away from Done.
                 ToolbarItem(placement: clearPlacement) {
-                    Button("summary.clear", role: .destructive) { confirmsClear = true }
-                        .disabled(items.isEmpty)
+                    Button("summary.clear", role: .destructive) { dayToClear = store.summary.activeDay.id }
+                        .disabled(entries.isEmpty)
                         .disabled(store.summary.activeDay.archivedUnit != nil)
                         .accessibilityIdentifier("summary-clear")
                 }
             }
-            .confirmationDialog("summary.clearQuestion", isPresented: $confirmsClear, titleVisibility: .visible) {
-                Button("summary.clearConfirm", role: .destructive) { store.clearSummary() }
+            .onChange(of: store.summary.activeDay.id) { _, _ in dayToClear = nil }
+            .confirmationDialog("summary.clearQuestion", isPresented: Binding(
+                get: { dayToClear != nil }, set: { if !$0 { dayToClear = nil } }
+            ), titleVisibility: .visible, presenting: dayToClear) { id in
+                Button("summary.clearConfirm", role: .destructive) { store.clearSummary(dayID: id) }
                     .accessibilityIdentifier("summary-clear-confirm")
             }
         }
         .sheet(isPresented: $createsDay) { SummaryEditSheet(summary: store.summary, entry: nil) }
-        .onAppear { store.summary.refresh() }
+        .onAppear { store.summary.refreshIfNeeded() }
         .onDisappear { copyResetTask?.cancel() }
         .sensoryFeedback(.success, trigger: copied) { _, newValue in newValue }
         .tint(Palette.text)
@@ -1340,6 +1546,7 @@ private struct SummaryEntryRow: View {
                 Button { editing = true } label: { Label("summary.edit", systemImage: "pencil").labelStyle(.iconOnly) }
                     .buttonStyle(.borderless)
                     .disabled(store.summary.activeDay.archivedUnit != nil)
+                    .accessibilityIdentifier("summary-edit-\(item.id.uuidString)")
                 Button(role: .destructive) {
                     store.removeSummaryEntry(id: item.id)
                 } label: {
@@ -1359,9 +1566,19 @@ private struct SummaryEntryRow: View {
             Text([calculation.basis, calculation.catalogRevision].compactMap { $0 }.joined(separator: " · ")).font(.caption)
             if calculation.reconstructed == true { Text("summary.reconstructed").font(.caption) }
             LabeledContent(fpsLabel, value: "\(DisplayFormat.fps(fps)) fps")
-            LabeledContent("result.perHour", value: "\(DisplayFormat.number(unit.converted(decimalGB: calculation.sensorGbPerHour))) \(unit.symbol)/h · \(DisplayFormat.number(calculation.sensorMbps)) Mb/s")
-            LabeledContent("result.planCapacity", value: "\(DisplayFormat.plannedDuration(settings.shootHours)) · \(DisplayFormat.compactStorage(calculation.dayTotalGb, unit: unit))")
-            LabeledContent("result.cardDuration", value: "\(DisplayFormat.duration(calculation.captureRuntimeHours)) · \(calculation.mediaLabel)")
+            LabeledContent("result.perHour", value: "\(DisplayFormat.hourlyRate(calculation.sensorGbPerHour, unit: unit)) \(unit.symbol)/h · \(DisplayFormat.number(calculation.sensorMbps)) Mb/s")
+            if item.entry.cardAllocation == true {
+                LabeledContent("summary.oneCard", value: DisplayFormat.compactStorage(calculation.dayTotalGb, unit: unit))
+            } else {
+                LabeledContent("result.planCapacity", value: "\(DisplayFormat.plannedDuration(settings.shootHours)) · \(DisplayFormat.compactStorage(calculation.dayTotalGb, unit: unit))")
+            }
+            LabeledContent("result.cardDuration", value: "\(DisplayFormat.cardRuntime(calculation.captureRuntimeHours)) · \(calculation.mediaLabel)")
+            if let backup = item.entry.backup {
+                LabeledContent("plan.backup", value: "\(DisplayFormat.compactStorage(backup.destinationGb(for: calculation.dayTotalGb), unit: unit)) × \(backup.copies) · \(AppText.key("plan.reserve")) \(backup.reservePercent)%")
+                if backup.proxyGb > 0 {
+                    LabeledContent("plan.proxy", value: DisplayFormat.proxyGigabytes(backup.proxyGb))
+                }
+            }
         }
         .sheet(isPresented: $editing) { SummaryEditSheet(summary: store.summary, entry: item.entry) }
         .padding(.vertical, 6)
@@ -1371,29 +1588,69 @@ private struct SummaryEntryRow: View {
     }
 }
 
+#if os(iOS)
+/// A single tap returns to the full result. Preserve the distinction between
+/// a theoretical exposure, a camera limit and an approximate flicker solution.
+private struct ShutterQuickResult: View {
+    let store: CalculatorStore
+
+    var body: some View {
+        let result = store.shutterCalculation
+        HStack(spacing: 10) {
+            if let exposure = result.exposure {
+                if let limit = result.maximumExposure {
+                    Image(systemName: "exclamationmark.triangle")
+                    VStack(alignment: .leading) {
+                        Text("shutter.primary.theoretical").font(.caption2)
+                        Text("\(DisplayFormat.shutterNumber(exposure.angle))°")
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing) {
+                        Text("shutter.field.maxAngle").font(.caption2)
+                        Text("\(DisplayFormat.shutterNumber(limit.angle))° · \(DisplayFormat.shutterTime(limit))")
+                    }
+                } else {
+                    if result.compromise != nil && store.shutterSettings.mode == .flicker {
+                        Text("shutter.compromise.title").font(.caption)
+                    } else {
+                        Text("\(DisplayFormat.fps(store.shutterSettings.sensorFps)) fps")
+                            .font(.caption).foregroundStyle(Palette.muted)
+                    }
+                    Spacer(minLength: 0)
+                    Text("\(DisplayFormat.shutterNumber(exposure.angle))° · \(DisplayFormat.shutterTime(exposure))")
+                }
+            } else {
+                Text(result.status == .noCandidates ? "shutter.live.noCandidates" : "shutter.invalid")
+                    .font(.callout)
+                Spacer(minLength: 0)
+            }
+            Image(systemName: "arrow.up").font(.caption).accessibilityHidden(true)
+        }
+        .font(.system(.body, design: .monospaced))
+        .monospacedDigit()
+        .minimumScaleFactor(0.78)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: Layout.controlHeight)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .workbenchSurface(cornerRadius: 16)
+    }
+}
+#endif
+
 private struct ShutterView: View {
     let store: CalculatorStore
     let isWide: Bool
     let scrollProxy: ScrollViewProxy
+    @Binding var readoutAboveViewport: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedInput: ShutterInputField?
-    // Draft text belongs to the editor; only parsed numeric values enter the pure calculation model.
-    @State private var rigDrafts: [ShutterRigID: [ShutterInputField: String]] = [:]
-    @State private var rigValidatedFields: [ShutterRigID: Set<ShutterInputField>] = [:]
     @State private var workspaceSheet: ShutterSheet?
     @State private var editingRig: ShutterRigID?
-    private var drafts: [ShutterInputField: String] {
-        get { rigDrafts[store.shutterWorkspace.selectedRig] ?? [:] }
-        nonmutating set { rigDrafts[store.shutterWorkspace.selectedRig] = newValue }
-    }
-    private var validatedFields: Set<ShutterInputField> {
-        get { rigValidatedFields[store.shutterWorkspace.selectedRig] ?? [] }
-        nonmutating set { rigValidatedFields[store.shutterWorkspace.selectedRig] = newValue }
-    }
     @State private var resultHeight: CGFloat = 0
     @State private var editingResultHeight: CGFloat = 0
-    @State private var importFeedback: String?
+    @State private var importFeedback: (sensor: Double, project: Double?)?
     @State private var copyRevision = 0
     @State private var showsCopyConfirmation = false
     private var result: ShutterCalculation { store.shutterCalculation }
@@ -1472,22 +1729,19 @@ private struct ShutterView: View {
         }
         .onChange(of: focusedInput) { old, new in
             if let old, let editingRig {
-                // Blur belongs to the rig that owned focus, even if selection has already moved.
-                rigValidatedFields[editingRig, default: []].insert(old)
-                if editingRig == store.shutterWorkspace.selectedRig { store.rememberShutterResult() }
+                store.finishShutterField(old, rig: editingRig)
             }
             if old == nil, new != nil { editingResultHeight = resultHeight }
             editingRig = new == nil ? nil : store.shutterWorkspace.selectedRig
         }
         .onChange(of: store.shutterInputRevision) { _, _ in
-            drafts.removeAll()
-            validatedFields.removeAll()
             importFeedback = nil
             focusedInput = nil
             showsCopyConfirmation = false
         }
         .onChange(of: store.shutterSettings.mode) { _, _ in
             focusedInput = nil
+            editingResultHeight = 0
             importFeedback = nil
         }
         .onChange(of: store.shutterWorkspace.selectedRig) { _, _ in
@@ -1502,7 +1756,8 @@ private struct ShutterView: View {
             }.accessibilityIdentifier("shutter-import-both")
             Button("shutter.library.cancel", role: .cancel) {}
         } message: {
-            Text("\(store.currentCamera.name) → \(store.shutterWorkspace.selectedRig.rawValue) · \(store.shutterWorkspace.active.cameraLabel)")
+            let rig = store.shutterWorkspace.active
+            Text(verbatim: "\(store.currentCamera.name) → \(rig.id.rawValue)" + (rig.cameraLabel.isEmpty ? "" : " · \(rig.cameraLabel)"))
         }
         .sheet(item: $workspaceSheet) { sheet in
             switch sheet {
@@ -1534,6 +1789,11 @@ private struct ShutterView: View {
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("shutter-controls")
+        #if os(iOS)
+        // The ruler and preset strips scroll beyond their visible column.
+        // Keep their hit and accessibility regions out of the adjacent result.
+        .contentShape([.interaction, .accessibility], Rectangle())
+        #endif
     }
 
     // Import is a secondary action of the camera FPS field, with a full accessible
@@ -1542,14 +1802,7 @@ private struct ShutterView: View {
     private func applyImportedRates(includeProject: Bool) {
         focusedInput = nil
         showsCopyConfirmation = false
-        let imported = store.importShutterFrameRates(includeProject: includeProject)
-        importFeedback = AppText.imported(sensorFps: imported.sensor, projectFps: imported.project)
-        // Import replaces the selected fields only. Keep an unfinished project draft on camera-only import.
-        let fields: [ShutterInputField] = includeProject ? [.sensorFps, .projectFps] : [.sensorFps]
-        for field in fields {
-            drafts.removeValue(forKey: field)
-            validatedFields.remove(field)
-        }
+        importFeedback = store.importShutterFrameRates(includeProject: includeProject)
     }
 
     private var importFrameRatesButton: some View {
@@ -1598,6 +1851,8 @@ private struct ShutterView: View {
             numberField("shutter.field.baseline", field: .targetAngle, suffix: "°")
             FieldCard("shutter.field.lightCheck") {
                 Toggle("shutter.field.lightCheck", isOn: value(\.checksFlicker))
+                    .labelsHidden()
+                    .accessibilityLabel(Text("shutter.field.lightCheck"))
                     .accessibilityIdentifier("shutter-light-check")
             }
         }
@@ -1619,19 +1874,23 @@ private struct ShutterView: View {
             if store.shutterSettings.light == .displays {
                 VStack(alignment: .leading, spacing: 4) {
                     FieldCard("shutter.field.displayRates") {
-                        TextField("shutter.displayPlaceholder", text: displayRefreshDraft)
-                            .workbenchNumberStyle()
-                            .frame(minHeight: Layout.controlHeight)
-                            .focused($focusedInput, equals: .customLightHz)
-                            .submitLabel(.done)
-                            .onSubmit { focusedInput = nil }
-                            .accessibilityLabel(Text("shutter.displayAccessibility"))
-                            .accessibilityIdentifier("shutter-display-rates")
+                        HStack {
+                            TextField("shutter.displayPlaceholder", text: displayRefreshDraft)
+                                .workbenchNumberStyle()
+                                .frame(minHeight: Layout.controlHeight)
+                                .focused($focusedInput, equals: .customLightHz)
+                                .submitLabel(.done)
+                                .onSubmit { focusedInput = nil }
+                                .accessibilityLabel(Text("shutter.displayAccessibility"))
+                                .accessibilityIdentifier("shutter-display-rates")
+                            clearExpression(displayRefreshDraft, focus: .customLightHz,
+                                            label: "shutter.clearDisplays", id: "shutter-clear-displays")
+                        }
                     }
                     Text("shutter.displayHint")
                         .font(.caption)
                         .foregroundStyle(Palette.muted)
-                    if validatedFields.contains(.customLightHz), store.shutterSettings.displayRefreshMilliHz == nil {
+                    if store.shutterEditor.validatedFields.contains(.customLightHz), store.shutterSettings.displayRefreshMilliHz == nil {
                         Label(ShutterSettings.displayRefreshError, systemImage: "exclamationmark.circle")
                             .font(.caption)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1642,7 +1901,7 @@ private struct ShutterView: View {
         }
     }
 
-    private var shutterResult: some View {
+    private var primaryReadout: some View {
         let calculation = result
         return VStack(alignment: .leading, spacing: 12) {
             if let exposure = calculation.exposure {
@@ -1669,6 +1928,42 @@ private struct ShutterView: View {
                         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: exposure.angle)
                         .accessibilityIdentifier("shutter-angle-output")
                 }
+            } else {
+                switch calculation.status {
+                case .invalidInput(let field):
+                    statusLabel(field.error(for: store.shutterSettings[keyPath: field.keyPath]) ?? AppText.key("shutter.invalid"), symbol: "pencil.circle")
+                case .invalidDisplays:
+                    statusLabel(ShutterSettings.displayRefreshError, symbol: "pencil.circle")
+                case .numericalLimit:
+                    statusLabel(AppText.key("shutter.numericalLimit"), symbol: "exclamationmark.triangle")
+                case .noCandidates:
+                    noCandidates
+                default:
+                    EmptyView()
+                }
+            }
+        }
+        #if os(iOS)
+        // Observe only the crossing, not every scroll offset. A bottom inset
+        // leaves this upper edge stable as the user types or moves the dial.
+        .onGeometryChange(for: Bool.self) { geometry in
+            geometry.frame(in: .scrollView(axis: .vertical)).maxY <= 0
+        } action: { above in
+            readoutAboveViewport = above
+        }
+        #endif
+    }
+
+    private var shutterResult: some View {
+        let calculation = result
+        // A pending conversion hides the readout and its actions. On a
+        // stacked phone keep the measured height through blur and rig
+        // changes so the first valid tick cannot push the dial under the tabs.
+        let pendingConversion = usesCompactLayout && store.shutterSettings.mode == .conversion && calculation.exposure == nil
+        let reservedHeight = focusedInput != nil || pendingConversion ? editingResultHeight : 0
+        return VStack(alignment: .leading, spacing: 12) {
+            primaryReadout
+            if let exposure = calculation.exposure {
                 if !(store.shutterSettings.mode == .conversion && store.shutterSettings.direction == .angleToTime) {
                     Text(DisplayFormat.shutterTime(exposure))
                         .font(.system(.body, design: .monospaced))
@@ -1688,6 +1983,10 @@ private struct ShutterView: View {
                             .font(.system(.caption, design: .monospaced))
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("shutter-maximum-alternative")
+                        if let matches = calculation.maximumMatchesLightCycles {
+                            statusLabel(AppText.key(matches ? "shutter.limitAligned" : "shutter.limitPartial"),
+                                        symbol: matches ? "checkmark.circle" : "info.circle")
+                        }
                     }
                 }
                 HStack(spacing: 8) {
@@ -1736,7 +2035,7 @@ private struct ShutterView: View {
                                 if store.shutterSettings.mode == .flicker {
                                     Button("shutter.candidate.use") {
                                         focusedInput = nil
-                                        drafts.removeValue(forKey: .preferredAngle)
+                                        store.shutterEditor.text.removeValue(forKey: .preferredAngle)
                                         store.chooseShutterCandidate(candidate)
                                     }
                                     .buttonStyle(.bordered)
@@ -1751,19 +2050,6 @@ private struct ShutterView: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("shutter-candidates")
                 }
-            }
-
-            switch calculation.status {
-            case .invalidInput(let field):
-                statusLabel(field.error(for: store.shutterSettings[keyPath: field.keyPath]) ?? AppText.resolve("shutter.invalid", defaultValue: "Enter a valid value to calculate.", comment: "Invalid shutter result status."), symbol: "pencil.circle")
-            case .invalidDisplays:
-                statusLabel(ShutterSettings.displayRefreshError, symbol: "pencil.circle")
-            case .numericalLimit:
-                statusLabel(AppText.resolve("shutter.numericalLimit", defaultValue: "Values exceed calculation precision. Use a less extreme input.", comment: "Numerical limit status."), symbol: "exclamationmark.triangle")
-            case .noCandidates:
-                noCandidates
-            default:
-                EmptyView()
             }
 
             if calculation.compromise != nil {
@@ -1785,7 +2071,7 @@ private struct ShutterView: View {
         }
         .frame(maxWidth: .infinity,
                minHeight: max(store.shutterSettings.mode == .conversion ? Layout.shutterResultMinimumHeight : 0,
-                              focusedInput == nil ? 0 : editingResultHeight), alignment: .topLeading)
+                              reservedHeight), alignment: .topLeading)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             resultHeight = height
             if focusedInput != nil { editingResultHeight = max(editingResultHeight, height) }
@@ -1795,6 +2081,7 @@ private struct ShutterView: View {
         .accessibilityElement(children: .contain)
         .textSelection(.enabled)
         .accessibilityIdentifier("shutter-results")
+        .id(CalculatorView.shutter)
     }
 
     private var shutterDetails: some View {
@@ -1923,12 +2210,14 @@ private struct ShutterView: View {
                     .font(.caption).foregroundStyle(Palette.muted)
             }
             if field == .sensorFps, let importFeedback {
-                Label(importFeedback, systemImage: "checkmark.circle")
+                Label(AppText.imported(sensorFps: importFeedback.sensor, projectFps: importFeedback.project),
+                      systemImage: "checkmark.circle")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("shutter-import-feedback")
             }
-            if validatedFields.contains(field), let error = field.error(for: store.shutterSettings[keyPath: field.keyPath]) {
+            if store.shutterEditor.validatedFields.contains(field), let error = field.error(for: store.shutterSettings[keyPath: field.keyPath]) {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1938,6 +2227,23 @@ private struct ShutterView: View {
         .id(field)
     }
 
+    // Replacing a fraction or a list should not require selecting several text
+    // tokens. Use the editing binding so clearing also invalidates the old result.
+    private func clearExpression(_ text: Binding<String>, focus: ShutterInputField,
+                                 label: LocalizedStringKey, id: String) -> some View {
+        Button {
+            text.wrappedValue = ""
+            focusedInput = focus
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .frame(minWidth: Layout.controlHeight, minHeight: Layout.controlHeight)
+        }
+        .buttonStyle(WorkbenchPressStyle())
+        .disabled(text.wrappedValue.isEmpty)
+        .accessibilityLabel(Text(label))
+        .accessibilityIdentifier(id)
+    }
+
     private func numberCard(_ title: LocalizedStringKey, field: ShutterInputField, suffix: String,
                             presets: Bool) -> some View {
         FieldCard(title) {
@@ -1945,28 +2251,12 @@ private struct ShutterView: View {
                 numberInput(title, field: field, suffix: suffix,
                             alignment: usesCompactLayout ? .trailing : .leading)
                 if field == .shutterDenominator {
-                    // Expressions contain separators/units; clear explicitly without losing
-                    // focus or asking the operator to select individual text tokens.
-                    Button {
-                        showsCopyConfirmation = false
-                        drafts[field] = ""
-                        validatedFields.remove(field)
-                        store.updateShutterSettings(Double.nan, at: field.keyPath)
-                        focusedInput = field
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .frame(minWidth: Layout.controlHeight, minHeight: Layout.controlHeight)
-                    }
-                    .buttonStyle(WorkbenchPressStyle())
-                    .disabled(draft(field).wrappedValue.isEmpty)
-                    .accessibilityLabel(Text("shutter.clearTime"))
-                    .accessibilityIdentifier("shutter-clear-time")
+                    clearExpression(draft(field), focus: field, label: "shutter.clearTime", id: "shutter-clear-time")
                 }
                 if !suffix.isEmpty { Text(verbatim: suffix).foregroundStyle(Palette.muted) }
                 if presets {
                     Menu {
-                        // 100/3 is a capture cadence; keep the project-rate preset choices unchanged.
-                        ForEach(ShutterFramePreset.allCases.filter { field == .sensorFps || $0 != .fractional100Over3 }) { preset in
+                        ForEach(ShutterFramePreset.dialPresets(for: field)) { preset in
                             Button(preset.label) { setNumber(preset.fps, field: field) }
                         }
                     } label: {
@@ -1993,7 +2283,7 @@ private struct ShutterView: View {
             .numericKeyboard(allowsTimeExpression: field == .shutterDenominator)
             .focused($focusedInput, equals: field)
             .submitLabel(.done)
-            .onSubmit { validatedFields.insert(field); focusedInput = nil }
+            .onSubmit { store.shutterEditor.validatedFields.insert(field); focusedInput = nil }
             .accessibilityLabel(Text(title))
             .accessibilityHint(Text(suffix))
             .accessibilityIdentifier("shutter-\(field.rawValue)")
@@ -2030,9 +2320,10 @@ private struct ShutterView: View {
 
     private func dialFrameRate(_ fps: Double, field: ShutterInputField) {
         showsCopyConfirmation = false
+        importFeedback = nil
         focusedInput = nil
-        drafts.removeValue(forKey: field)
-        validatedFields.remove(field)
+        store.shutterEditor.text.removeValue(forKey: field)
+        store.shutterEditor.validatedFields.remove(field)
         store.updateShutterSettings(fps, at: field.keyPath, persisting: false)
     }
     #endif
@@ -2043,13 +2334,13 @@ private struct ShutterView: View {
             // focus/submit handler records history only when editing is completed.
             showsCopyConfirmation = false
             store.updateShutterSettings(text, at: \.displayRefreshRates)
-            validatedFields.remove(.customLightHz)
+            store.shutterEditor.validatedFields.remove(.customLightHz)
         })
     }
 
     private func draft(_ field: ShutterInputField) -> Binding<String> {
         Binding(get: {
-            if let draft = drafts[field] { return draft }
+            if let draft = store.shutterEditor.text[field] { return draft }
             let number = store.shutterSettings[keyPath: field.keyPath]
             guard number.isFinite else { return "" }
             let formatted = DisplayFormat.shutterNumber(number)
@@ -2057,7 +2348,8 @@ private struct ShutterView: View {
         }, set: { text in
             // Clear feedback at the edit event; NaN draft settings are not an Equatable trigger.
             showsCopyConfirmation = false
-            drafts[field] = text
+            if field == .sensorFps || field == .projectFps { importFeedback = nil }
+            store.shutterEditor.text[field] = text
             // A trailing decimal separator is an unfinished draft, never a silently committed integer.
             let separator = Locale.current.decimalSeparator ?? "."
             let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2065,15 +2357,16 @@ private struct ShutterView: View {
             let parsed = field == .shutterDenominator ? ShutterTimeInput.denominator(text)
                 : (normalized.hasSuffix(".") ? nil : Double(normalized))
             store.updateShutterSettings(parsed ?? .nan, at: field.keyPath)
-            validatedFields.remove(field)
+            store.shutterEditor.validatedFields.remove(field)
         })
     }
 
     private func setNumber(_ number: Double, field: ShutterInputField) {
         showsCopyConfirmation = false
+        if field == .sensorFps || field == .projectFps { importFeedback = nil }
         focusedInput = nil
-        drafts.removeValue(forKey: field)
-        validatedFields.remove(field)
+        store.shutterEditor.text.removeValue(forKey: field)
+        store.shutterEditor.validatedFields.remove(field)
         store.updateShutterSettings(number, at: field.keyPath)
         store.rememberShutterResult()
     }

@@ -22,6 +22,33 @@ struct RecordingSnapshot: Codable, Hashable {
     }
 }
 
+/// Keep each setup's backup policy with its rate so later edits and archived
+/// handoffs do not depend on the current window's planning controls.
+struct RecordingBackupPlan: Codable, Hashable {
+    let copies: Int
+    let reservePercent: Int
+    let proxyGb: Double
+
+    func destinationGb(for recordedGb: Double) -> Double {
+        (recordedGb + proxyGb) / (1 - Double(reservePercent) / 100)
+    }
+}
+
+/// Keep the rounding lost at each addition, including when editing or removing
+/// a larger row. An exact-fit disk should not appear short after many entries.
+private struct StorageTotal {
+    private var sum = 0.0
+    private var correction = 0.0
+    var gigabytes: Double { sum + correction }
+
+    mutating func add(_ amount: Double) {
+        let next = sum + amount
+        // Neumaier summation recovers the residual from the larger operand.
+        correction += abs(sum) >= abs(amount) ? (sum - next) + amount : (amount - next) + sum
+        sum = next
+    }
+}
+
 struct SummaryEntry: Codable, Identifiable, Hashable {
     let id: UUID
     var settings: CaptureSettings
@@ -29,6 +56,29 @@ struct SummaryEntry: Codable, Identifiable, Hashable {
     var rig: String?
     var snapshot: RecordingSnapshot?
     var cardAllocation: Bool?
+    var backup: RecordingBackupPlan?
+}
+
+/// An index slot survives even when its separately stored record cannot be
+/// read. Only real entries are Codable, so a later edit cannot write a
+/// placeholder over data that a newer app might still understand.
+struct SummaryRow: Identifiable, Equatable {
+    let id: UUID
+    let entry: SummaryEntry?
+    let indexID: String
+    var snapshot: RecordingSnapshot? { entry?.snapshot }
+
+    init(_ entry: SummaryEntry) {
+        id = entry.id
+        self.entry = entry
+        indexID = entry.id.uuidString
+    }
+
+    init(unreadable indexID: String, id: UUID) {
+        self.id = id
+        entry = nil
+        self.indexID = indexID
+    }
 }
 
 struct SummaryItem: Identifiable {
@@ -48,7 +98,7 @@ struct ShootingDay: Codable, Identifiable, Equatable {
 
 /// Store each immutable estimate separately. An addition updates one row and the day's index;
 /// opening another window or Siri reads the same index, including changes from other processes.
-@Observable final class RecordingSummary {
+@MainActor @Observable final class RecordingSummary {
     static let key = "fffilm.recording-summary-v1"
     static let daysKey = "fffilm.recording-days-v2"
     static let didChange = Notification.Name("FFFilmRecordingSummaryDidChange")
@@ -59,18 +109,51 @@ struct ShootingDay: Codable, Identifiable, Equatable {
     @ObservationIgnored private var observer: NSObjectProtocol?
     private(set) var days: [ShootingDay] = []
     private(set) var activeDay: ShootingDay
-    private(set) var entries: [SummaryEntry] = []
-    private(set) var totalGb = 0.0
+    private(set) var entries: [SummaryRow] = []
+    private var recorded = StorageTotal()
+    var totalGb: Double { recorded.gigabytes }
     @ObservationIgnored private var lastRevision: String?
     private let revisionKey = "fffilm.recording-revision-v2"
     @ObservationIgnored private var refreshedDate = Date.now
+    // Keep just the previous day's copy-on-write rows and its compensated sum.
+    // Revisiting a handoff must restore the exact total, including rounding residuals.
+    @ObservationIgnored private var previousDay: (id: UUID, entries: [SummaryRow], recorded: StorageTotal, unavailable: Int)?
 
-    private func refreshBeforeWrite() {
-        if lastRevision != defaults.string(forKey: revisionKey) || !Calendar.current.isDateInToday(refreshedDate) { refresh() }
+    func refreshIfNeeded(returnToOpenDay: Bool = false) {
+        if lastRevision != defaults.string(forKey: revisionKey) || !Calendar.current.isDateInToday(refreshedDate) {
+            refresh(returnToOpenDay: returnToOpenDay)
+        } else if returnToOpenDay, activeDay.archivedUnit != nil,
+                  let openDay = days.first(where: { $0.archivedUnit == nil }) {
+            display(openDay)
+        }
     }
     private var indexKey: String { "fffilm.recording-index." + activeDay.id.uuidString }
     private func rowKey(_ id: UUID) -> String { "fffilm.recording-entry." + id.uuidString }
-    var items: [SummaryItem] { entries.compactMap { entry in entry.snapshot.map { SummaryItem(entry: entry, calculation: $0) } } }
+    var items: [SummaryItem] {
+        entries.compactMap { row in
+            guard let entry = row.entry, let snapshot = entry.snapshot else { return nil }
+            return SummaryItem(entry: entry, calculation: snapshot)
+        }
+    }
+    // Missing estimates can only come from saved rows. Keep the live rate
+    // readout constant-time while the operator scrolls a dial.
+    private var unavailableCount = 0
+    var estimatedCount: Int { entries.count - unavailableCount }
+
+    /// With different copy counts the first destination holds one copy of every
+    /// setup. Never present an incomplete day as a safe backup budget.
+    var dailyBackup: (firstGb: Double, allGb: Double)? {
+        guard !entries.isEmpty else { return nil }
+        var first = StorageTotal(), all = StorageTotal()
+        for row in entries {
+            guard let snapshot = row.snapshot, let backup = row.entry?.backup else { return nil }
+            let size = backup.destinationGb(for: snapshot.dayTotalGb)
+            first.add(size)
+            all.add(size * Double(backup.copies))
+        }
+        guard first.gigabytes.isFinite, all.gigabytes.isFinite else { return nil }
+        return (first.gigabytes, all.gigabytes)
+    }
 
     init(defaults: UserDefaults, engine: CalculatorEngine) {
         self.defaults = defaults; self.engine = engine
@@ -87,6 +170,8 @@ struct ShootingDay: Codable, Identifiable, Equatable {
     isolated deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
     func refresh(returnToOpenDay: Bool = false) {
+        // A different window or process may have edited either cached day.
+        previousDay = nil
         lastRevision = defaults.string(forKey: revisionKey); refreshedDate = .now
         if let data = defaults.data(forKey: Self.daysKey),
            let book = try? JSONDecoder().decode(Book.self, from: data),
@@ -118,15 +203,9 @@ struct ShootingDay: Codable, Identifiable, Equatable {
                         days.append(activeDay)
                     }
                     entries = grouped[date, default: []].map { original in
-                        var entry = original
-                        let settings = entry.settings
-                        let result = engine.calculate(settings: settings)
-                        if entry.snapshot == nil, result.hasEstimate, engine.normalized(settings) == settings {
-                            entry.snapshot = RecordingSnapshot(result, unit: storedUnit)
-                            entry.snapshot?.reconstructed = true
-                        }
+                        let entry = reconstruct(original)
                         write(entry)
-                        return entry
+                        return SummaryRow(entry)
                     }
                     writeIndex()
                 }
@@ -137,13 +216,40 @@ struct ShootingDay: Codable, Identifiable, Equatable {
         readEntries()
     }
 
+    private func reconstruct(_ original: SummaryEntry) -> SummaryEntry {
+        // Only explicit catalog aliases are safe. Normalization must never silently
+        // substitute a different camera, format, card or cadence in a historical row.
+        let settings = engine.migratingLegacyIdentifiers(original.settings)
+        guard original.snapshot == nil, engine.normalized(settings) == settings else { return original }
+        let result = engine.calculate(settings: settings)
+        guard result.hasEstimate else { return original }
+        var entry = original
+        entry.snapshot = RecordingSnapshot(result, unit: activeDay.archivedUnit ?? storedUnit)
+        entry.snapshot?.reconstructed = true
+        return entry
+    }
+
     private func readEntries() {
         let ids = defaults.stringArray(forKey: indexKey) ?? []
-        entries = ids.compactMap { id in
-            guard let uuid = UUID(uuidString: id), let data = defaults.data(forKey: rowKey(uuid)) else { return nil }
-            return try? JSONDecoder().decode(SummaryEntry.self, from: data)
+        let decoder = JSONDecoder()
+        entries = ids.map { id in
+            // Preserve the original index even for a malformed key. A temporary
+            // identity lets the user remove that row without inventing a record.
+            guard let uuid = UUID(uuidString: id) else { return SummaryRow(unreadable: id, id: UUID()) }
+            guard let data = defaults.data(forKey: rowKey(uuid)),
+                  let entry = try? decoder.decode(SummaryEntry.self, from: data), entry.id == uuid else {
+                return SummaryRow(unreadable: id, id: uuid)
+            }
+            // Repair already migrated v2 rows on first access, including archived days.
+            guard entry.snapshot == nil, engine.migratingLegacyIdentifiers(entry.settings) != entry.settings else {
+                return SummaryRow(entry)
+            }
+            let repaired = reconstruct(entry)
+            if repaired.snapshot != nil { write(repaired) }
+            return SummaryRow(repaired)
         }
-        totalGb = entries.reduce(0) { $0 + ($1.snapshot?.dayTotalGb ?? 0) }
+        recorded = entries.reduce(into: StorageTotal()) { $0.add($1.snapshot?.dayTotalGb ?? 0) }
+        unavailableCount = entries.count { $0.snapshot == nil }
     }
 
     private var storedUnit: StorageUnit {
@@ -154,28 +260,41 @@ struct ShootingDay: Codable, Identifiable, Equatable {
         // Starting a new sheet seals the previous handoff, including its presentation unit.
         for index in days.indices where days[index].archivedUnit == nil { days[index].archivedUnit = storedUnit }
         activeDay = ShootingDay(id: UUID(), project: project.trimmingCharacters(in: .whitespacesAndNewlines), date: date, followsCalendar: followsCalendar)
-        days.append(activeDay); entries = []; totalGb = 0
+        days.append(activeDay); entries = []; recorded = StorageTotal(); unavailableCount = 0
         writeBook(); notify()
     }
 
     func renameDay(_ name: String) {
         guard activeDay.archivedUnit == nil else { return }
-        refreshBeforeWrite()
+        refreshIfNeeded()
         guard let i = days.firstIndex(where: { $0.id == activeDay.id }) else { return }
         activeDay.project = name.trimmingCharacters(in: .whitespacesAndNewlines)
         days[i] = activeDay; writeBook(); notify()
     }
 
     func selectDay(_ day: ShootingDay) {
-        guard let stored = days.first(where: { $0.id == day.id }) else { return }
-        // Browsing an archive is local; other operators and Siri continue using the open day.
-        activeDay = stored
-        readEntries()
+        refreshIfNeeded()
+        guard day.id != activeDay.id, let stored = days.first(where: { $0.id == day.id }) else { return }
+        display(stored)
     }
 
-    func add(_ settings: CaptureSettings, card: Bool = false, rig: String = "") {
+    // Browsing an archive is local; other operators and Siri continue using the open day.
+    private func display(_ day: ShootingDay) {
+        let cached = previousDay
+        previousDay = (activeDay.id, entries, recorded, unavailableCount)
+        activeDay = day
+        if let cached, cached.id == day.id {
+            entries = cached.entries
+            recorded = cached.recorded
+            unavailableCount = cached.unavailable
+        } else {
+            readEntries()
+        }
+    }
+
+    func add(_ settings: CaptureSettings, card: Bool = false, rig: String = "", backup: RecordingBackupPlan? = nil) {
         guard activeDay.archivedUnit == nil else { return }
-        refreshBeforeWrite()
+        refreshIfNeeded()
         let result = engine.calculate(settings: settings)
         guard result.hasEstimate else { return }
         var snapshot = RecordingSnapshot(result, unit: storedUnit)
@@ -185,39 +304,46 @@ struct ShootingDay: Codable, Identifiable, Equatable {
             snapshot.dayTotalGb = result.media.capacityGb
             saved.shootHours = result.captureRuntimeHours
         }
-        let entry = SummaryEntry(id: UUID(), settings: saved, added: .now, rig: rig, snapshot: snapshot, cardAllocation: card)
-        write(entry); entries.append(entry); totalGb += snapshot.dayTotalGb
+        let entry = SummaryEntry(id: UUID(), settings: saved, added: .now, rig: rig, snapshot: snapshot,
+                                 cardAllocation: card, backup: backup)
+        write(entry); entries.append(SummaryRow(entry)); recorded.add(snapshot.dayTotalGb)
         writeIndex(); notify()
     }
 
     func edit(_ id: UUID, rig: String, hours: Double) {
         guard activeDay.archivedUnit == nil else { return }
-        refreshBeforeWrite()
-        guard let index = entries.firstIndex(where: { $0.id == id }), var snapshot = entries[index].snapshot else { return }
-        if entries[index].cardAllocation != true {
+        refreshIfNeeded()
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              var entry = entries[index].entry, var snapshot = entry.snapshot else { return }
+        if entry.cardAllocation != true {
             guard hours.isFinite, CaptureSettings.shootHoursRange.contains(hours) else { return }
-            totalGb -= snapshot.dayTotalGb
+            recorded.add(-snapshot.dayTotalGb)
             snapshot.dayTotalGb = hours * snapshot.sensorGbPerHour
-            entries[index].settings.shootHours = hours
-            entries[index].snapshot = snapshot; totalGb += snapshot.dayTotalGb
+            entry.settings.shootHours = hours
+            entry.snapshot = snapshot; recorded.add(snapshot.dayTotalGb)
         }
-        entries[index].rig = rig; write(entries[index]); notify()
+        entry.rig = rig
+        entries[index] = SummaryRow(entry)
+        write(entry); notify()
     }
 
     func remove(_ id: UUID) {
         guard activeDay.archivedUnit == nil else { return }
-        refreshBeforeWrite()
+        refreshIfNeeded()
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        totalGb -= entries.remove(at: index).snapshot?.dayTotalGb ?? 0
-        if entries.isEmpty { totalGb = 0 }
+        if let snapshot = entries.remove(at: index).snapshot { recorded.add(-snapshot.dayTotalGb) }
+        else { unavailableCount -= 1 }
+        if estimatedCount == 0 { recorded = StorageTotal() }
         writeIndex(); defaults.removeObject(forKey: rowKey(id)); notify()
     }
 
-    func clear() {
-        guard activeDay.archivedUnit == nil else { return }
-        refreshBeforeWrite()
+    func clear(dayID: UUID) {
+        refreshIfNeeded()
+        // A different window or midnight rollover can switch the open day
+        // between showing a destructive confirmation and accepting it.
+        guard activeDay.id == dayID, activeDay.archivedUnit == nil else { return }
         let removed = entries
-        entries = []; totalGb = 0; writeIndex()
+        entries = []; recorded = StorageTotal(); unavailableCount = 0; writeIndex()
         for entry in removed { defaults.removeObject(forKey: rowKey(entry.id)) }
         notify()
     }
@@ -230,7 +356,7 @@ struct ShootingDay: Codable, Identifiable, Equatable {
             defaults.set(data, forKey: Self.daysKey)
         }
     }
-    private func writeIndex() { defaults.set(entries.map { $0.id.uuidString }, forKey: indexKey) }
+    private func writeIndex() { defaults.set(entries.map(\.indexID), forKey: indexKey) }
     private func notify() {
         lastRevision = UUID().uuidString
         defaults.set(lastRevision, forKey: revisionKey)

@@ -92,19 +92,22 @@ private struct ShutterRecordDetail: View {
 
     var body: some View {
         Form {
-            Section {
-                Text(store.summary(for: record)).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                LabeledContent("shutter.library.recorded", value: record.date.formatted(date: .abbreviated, time: .shortened))
-            }
-            if record.fieldChecked { Section { Text("shutter.library.checkScope").font(.caption) } }
+            // Long field notes can push both actions out of a small phone's
+            // initial viewport. Keep the named destination visible on entry.
             Section {
                 Button(AppText.shutterRestoreLabel(record.rig), action: restore)
+                    .accessibilityIdentifier("shutter-detail-restore")
                 Button(copied ? "shutter.copied" : "shutter.copyResult") {
                     store.shutterWorkspace.remember(record)
                     PlatformClipboard.copy(store.summary(for: record))
                     copied = true; copyRevision += 1
                 }
             }
+            Section {
+                Text(store.summary(for: record)).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                LabeledContent("shutter.library.recorded", value: record.date.formatted(date: .abbreviated, time: .shortened))
+            }
+            if record.fieldChecked { Section { Text("shutter.library.checkScope").font(.caption) } }
             if store.shutterWorkspace.saved.contains(where: { $0.id == record.id }) {
                 Section { Button("shutter.library.delete", role: .destructive) { confirmsDelete = true } }
             }
@@ -150,6 +153,7 @@ struct ShutterSaveView: View {
                 }
                 Section {
                     Toggle("shutter.library.fieldCheck", isOn: $checked)
+                        .workbenchSwitches()
                         .accessibilityIdentifier("shutter-record-checked")
                     TextField("shutter.library.conditions", text: $conditions, axis: .vertical)
                         .lineLimit(3...6)

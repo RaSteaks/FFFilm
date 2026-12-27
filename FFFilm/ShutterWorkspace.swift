@@ -44,8 +44,19 @@ final class ShutterWorkspace {
     @ObservationIgnored private let defaults: UserDefaults
     private(set) var selectedRig: ShutterRigID
     private(set) var rigs: [ShutterRig]
-    private(set) var recent: [ShutterRecord]
-    private(set) var saved: [ShutterRecord]
+    // The calculator and rig switcher need only the three rigs. Decode the
+    // potentially much larger history on first use, once per saved payload.
+    private var libraryData: Data?
+    @ObservationIgnored private var decodedLibrary: Library?
+    private var library: Library {
+        let data = libraryData
+        if let decodedLibrary { return decodedLibrary }
+        let value = Self.decodeLibrary(data)
+        decodedLibrary = value
+        return value
+    }
+    var recent: [ShutterRecord] { library.recent }
+    var saved: [ShutterRecord] { library.saved }
 
     private struct RigMemory: Codable {
         var version = 1
@@ -65,28 +76,24 @@ final class ShutterWorkspace {
 
     init(defaults: UserDefaults, migrating settings: ShutterSettings) {
         self.defaults = defaults
-        let memory = defaults.data(forKey: Self.rigsKey)
-            .flatMap { try? JSONDecoder().decode(RigMemory.self, from: $0) }
-        if let memory, memory.isValid {
+        if let memory = Self.loadRigs(defaults) {
             selectedRig = memory.selected; rigs = memory.rigs
         } else {
             selectedRig = .a
             rigs = ShutterRigID.allCases.map { ShutterRig(id: $0, settings: $0 == .a ? settings : .default) }
         }
-        let library = Self.loadLibrary(defaults)
-        recent = library.recent; saved = library.saved
+        libraryData = defaults.data(forKey: Self.libraryKey)
     }
 
     var active: ShutterRig { rigs.first { $0.id == selectedRig }! }
 
     func select(_ id: ShutterRigID) {
         // Refresh the incoming slot only; another window's current editor remains independent.
-        if let data = defaults.data(forKey: Self.rigsKey),
-           let latest = try? JSONDecoder().decode(RigMemory.self, from: data), latest.isValid,
-           let incoming = latest.rigs.first(where: { $0.id == id }),
+        let latest = Self.loadRigs(defaults)
+        if let incoming = latest?.rigs.first(where: { $0.id == id }),
            let index = rigs.firstIndex(where: { $0.id == id }) { rigs[index] = incoming }
         selectedRig = id
-        persistActiveRig()
+        persistActiveRig(merging: latest)
     }
 
     func update(settings: ShutterSettings, cameraLabel: String? = nil) {
@@ -94,14 +101,18 @@ final class ShutterWorkspace {
               let index = rigs.firstIndex(where: { $0.id == selectedRig }) else { return }
         rigs[index].settings = settings
         if let cameraLabel { rigs[index].cameraLabel = cameraLabel.trimmingCharacters(in: .whitespacesAndNewlines) }
-        persistActiveRig()
+        persistActiveRig(merging: Self.loadRigs(defaults))
     }
 
-    private func persistActiveRig() {
-        var memory = defaults.data(forKey: Self.rigsKey)
-            .flatMap { try? JSONDecoder().decode(RigMemory.self, from: $0) }
-        if memory?.isValid != true { memory = RigMemory(selected: selectedRig, rigs: rigs) }
-        guard var memory, let index = memory.rigs.firstIndex(where: { $0.id == selectedRig }) else { return }
+    private static func loadRigs(_ defaults: UserDefaults) -> RigMemory? {
+        guard let data = defaults.data(forKey: rigsKey),
+              let memory = try? JSONDecoder().decode(RigMemory.self, from: data), memory.isValid else { return nil }
+        return memory
+    }
+
+    private func persistActiveRig(merging latest: RigMemory?) {
+        var memory = latest ?? RigMemory(selected: selectedRig, rigs: rigs)
+        guard let index = memory.rigs.firstIndex(where: { $0.id == selectedRig }) else { return }
         // Merge only the edited slot so a stale window cannot overwrite another rig's setup.
         memory.rigs[index] = active
         memory.selected = selectedRig
@@ -109,42 +120,49 @@ final class ShutterWorkspace {
     }
 
     func refreshLibrary() {
-        let latest = Self.loadLibrary(defaults)
-        recent = latest.recent; saved = latest.saved
+        let latest = defaults.data(forKey: Self.libraryKey)
+        guard latest != libraryData else { return }
+        decodedLibrary = nil
+        libraryData = latest
     }
 
     func remember(_ record: ShutterRecord) {
         guard record.isValid else { return }
         refreshLibrary()
-        if recent.first?.matches(record) == true { return }
-        recent.removeAll { $0.matches(record) }
-        recent.insert(record, at: 0)
-        recent = Array(recent.prefix(Self.recentLimit))
-        persistLibrary()
+        var updated = library
+        if updated.recent.first?.matches(record) == true { return }
+        updated.recent.removeAll { $0.matches(record) }
+        updated.recent.insert(record, at: 0)
+        updated.recent = Array(updated.recent.prefix(Self.recentLimit))
+        persistLibrary(updated)
     }
 
     func save(_ record: ShutterRecord) {
         guard record.isValid else { return }
         refreshLibrary()
-        saved.removeAll { $0.id == record.id }
-        saved.insert(record, at: 0)
-        persistLibrary()
+        var updated = library
+        updated.saved.removeAll { $0.id == record.id }
+        updated.saved.insert(record, at: 0)
+        persistLibrary(updated)
     }
 
     func deleteSaved(_ id: UUID) {
         refreshLibrary()
-        saved.removeAll { $0.id == id }
-        persistLibrary()
+        var updated = library
+        updated.saved.removeAll { $0.id == id }
+        persistLibrary(updated)
     }
 
-    private func persistLibrary() {
-        if let data = try? JSONEncoder().encode(Library(recent: recent, saved: saved)) {
+    private func persistLibrary(_ updated: Library) {
+        if let data = try? JSONEncoder().encode(updated) {
+            decodedLibrary = updated
+            libraryData = data
             defaults.set(data, forKey: Self.libraryKey)
         }
     }
 
-    private static func loadLibrary(_ defaults: UserDefaults) -> Library {
-        guard let data = defaults.data(forKey: libraryKey),
+    private static func decodeLibrary(_ data: Data?) -> Library {
+        guard let data,
               var library = try? JSONDecoder().decode(Library.self, from: data), library.version == 1 else { return Library() }
         func valid(_ records: [ShutterRecord]) -> [ShutterRecord] {
             var ids = Set<UUID>()

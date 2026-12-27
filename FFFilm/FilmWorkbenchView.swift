@@ -162,20 +162,37 @@ struct FilmWorkbenchView: View {
         .padding(.bottom, 8)
     }
     private var frameStrip: some View {
-        ScrollView(.horizontal) {
+        ScrollViewReader { proxy in
+            frameThumbnails.onChange(of: store.reviewRevision) { _, _ in
+                if let selected = store.selected { proxy.scrollTo(selected, anchor: .center) }
+            }
+        }
+    }
+    private var frameThumbnails: some View {
+        let flagged = Set(store.reviewTargets.map(\.frameID))
+        return ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 ForEach(store.project.frames) { frame in
                     let isCurrent = store.selected == frame.id
+                    let needsReview = flagged.contains(frame.id)
                     VStack(spacing: 5) {
                         // Highlight = the frame being viewed; the checkbox = batch export membership.
                         Button { store.showStrip = false; store.select(frame.id) } label: {
                             VStack(spacing: 3) {
                                 FilmFrameThumbnail(store: store, frame: frame)
+                                    .overlay(alignment: .topTrailing) {
+                                        if needsReview {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .foregroundStyle(.orange).padding(2)
+                                                .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 3))
+                                        }
+                                    }
                                 Text(frame.name).font(.caption.monospacedDigit())
                             }.padding(5)
                                 .background(isCurrent ? Color.white.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                                 .overlay { if isCurrent { RoundedRectangle(cornerRadius: 6).stroke(Palette.text.opacity(0.7), lineWidth: 1.5) } }
                         }.buttonStyle(.plain).accessibilityLabel(filmText("选择帧", "Select frame") + " " + frame.name)
+                            .accessibilityValue(needsReview ? filmText("需复核", "Needs review") : "")
                             .accessibilityAddTraits(isCurrent ? .isSelected : [])
                             .disabled(store.busy || store.hasPresentedSheet)
                         Toggle(filmText("批量导出", "Include in export") + " " + frame.name,
@@ -216,7 +233,7 @@ struct FilmWorkbenchView: View {
 
     private var cropControls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Detection is a geometric suggestion; an override leaves existing crops intact.
+            // A format change informs the next detection without moving existing crops.
             Picker(filmText("胶片规格", "Film format"), selection: Binding(get: { store.project.filmFormat }, set: { value in store.change { $0.filmFormat = value } })) {
                 Text(String(format: filmText("自动（%@）", "Automatic (%@)"), store.info?.layout.format?.title ?? filmText("未识别", "Unknown")))
                     .tag(Optional<FilmFormat>.none)
@@ -225,9 +242,21 @@ struct FilmWorkbenchView: View {
                 }
             }
             .accessibilityIdentifier("film-format-picker")
-            .help(filmText("根据扫描尺寸和齿孔识别规格；识别不准时可手动选择。", "Detected from scan dimensions and sprockets; select a format to correct it."))
+            .help(filmText("规格用于下次自动框选和添加帧，现有裁切框保持不变。", "The format guides the next detection and Add frame. Existing crops stay in place."))
             Button(filmText("自动框选画面", "Detect frames")) { store.detect() }
                 .accessibilityIdentifier("film-detect-frames")
+            let count = store.reviewTargets.count
+            if count > 0 {
+                Button {
+                    store.nextReviewTarget()
+                } label: {
+                    Label(String(format: filmText("定位下一处复核点（%d）", "Next review point (%d)"), count),
+                          systemImage: "scope")
+                }
+                .help(filmText("在整条视图定位待复核的边界或画面，保留缩放和导出勾选。",
+                               "Locate an uncertain edge or frame in strip view. Zoom and export checks are preserved."))
+                .accessibilityIdentifier("film-review-next")
+            }
             Picker(filmText("画布工具", "Canvas tool"), selection: $store.drawMode) {
                 Text(filmText("选择", "Select")).tag(0)
                 Text(filmText("框选新帧", "Draw frame")).tag(1)
@@ -252,9 +281,13 @@ struct FilmWorkbenchView: View {
                     .accessibilityIdentifier("film-clear-base")
             }
             Button(filmText("以当前帧校准", "Calibrate from current frame")) { store.calibrateCurrentFrame() }
-                .disabled(store.frame == nil)
+                .disabled(store.frame == nil || store.project.hasPlaceholderFrame)
                 .help(filmText("用当前帧帮助寻找其他自动框的边界，保留手工修改。", "Use this frame to refine other automatic frames. Manual edits are kept."))
                 .accessibilityIdentifier("film-calibrate-frame")
+            if store.detectionOptions.calibration != nil {
+                Button(filmText("清除画面校准", "Clear frame calibration")) { store.clearCalibration() }
+                    .accessibilityIdentifier("film-clear-calibration")
+            }
             HStack {
                 Button(filmText("添加帧", "Add frame")) { store.addFrame() }
                     .accessibilityIdentifier("film-add-frame")
@@ -262,19 +295,7 @@ struct FilmWorkbenchView: View {
                 Button(filmText("删除所选", "Remove selected")) { store.removeFrame() }.disabled(store.frame == nil)
             }
             if let frame = store.frame {
-                let edges = store.unresolvedEdges(for: frame)
-                if !edges.isEmpty {
-                    let labels = edges.map { edge in
-                        switch edge {
-                        case .left: filmText("左", "left")
-                        case .right: filmText("右", "right")
-                        case .top: filmText("上", "top")
-                        case .bottom: filmText("下", "bottom")
-                        }
-                    }.joined(separator: " · ")
-                    Label(filmText("待检查边界：", "Check edges: ") + labels, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                if let candidate = frame.detection, frame.rotation == 0 { reviewDetails(frame, candidate: candidate) }
                 TextField(filmText("帧名称", "Frame name"), text: Binding(get: { store.frame?.name ?? "" }, set: { name in store.updateFrame { $0.name = name } }))
                 cropField("X", key: \.x, range: 0...max(0, 1 - frame.crop.width))
                 cropField("Y", key: \.y, range: 0...max(0, 1 - frame.crop.height))
@@ -304,6 +325,46 @@ struct FilmWorkbenchView: View {
             }
         }
     }
+    private func reviewDetails(_ frame: FilmFrame, candidate: FilmFrameCandidate) -> some View {
+        let edges = store.unresolvedEdges(for: frame)
+        let confidence = store.currentConfidence(for: frame)
+        let concerns = [
+            confidence?.weakBase == true ? filmText("片基依据不足", "Weak film-base evidence") : nil,
+            confidence?.weakSeparation == true ? filmText("帧间隙不明显", "Unclear frame gaps") : nil,
+            confidence?.weakGeometry == true ? filmText("边界拟合不稳定", "Unstable edge fit") : nil
+        ].compactMap { $0 }
+        let flagged = !edges.isEmpty || confidence?.needsReview == true
+        return VStack(alignment: .leading, spacing: 4) {
+            if flagged {
+                Label(filmText("建议复核", "Review recommended"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                if !concerns.isEmpty { Text(concerns.joined(separator: " · ")) }
+                ForEach(edges, id: \.self) { edge in
+                    let side = switch edge {
+                    case .left: filmText("左边", "Left")
+                    case .right: filmText("右边", "Right")
+                    case .top: filmText("上边", "Top")
+                    case .bottom: filmText("下边", "Bottom")
+                    }
+                    let reason = switch candidate.edges[edge] {
+                    case .inferred: filmText("分界不确定，已保留重叠", "Uncertain boundary, overlap kept")
+                    case .needsRefinement: filmText("边界较弱", "Weak transition")
+                    default: filmText("未找到可靠边界", "No reliable boundary")
+                    }
+                    let focused = store.reviewTarget == FilmStore.ReviewTarget(frameID: frame.id, edge: edge)
+                    Label(side + " · " + reason, systemImage: focused ? "scope" : "minus")
+                        .foregroundStyle(focused ? Color.orange : Color.secondary)
+                }
+            } else if confidence != nil {
+                Label(filmText("自动框选依据充分", "Strong detection evidence"), systemImage: "viewfinder")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("film-review-details")
+    }
+
     private func cropField(_ label: String, key: WritableKeyPath<FilmRect, Double>, range: ClosedRange<Double>) -> some View {
         FilmSlider(label: label, value: Binding(get: { store.frame?.crop[keyPath: key] ?? 0 }, set: { value in store.updateFrame { $0.crop[keyPath: key] = value } }), range: range, store: store)
     }
@@ -449,6 +510,7 @@ struct FilmCanvas: View {
     }
 
     private func borderFeedback(for frame: FilmFrame, in size: CGSize) -> some View {
+        let unresolved = store.unresolvedEdges(for: frame)
         let rect = CGRect(x: frame.crop.x * size.width, y: frame.crop.y * size.height,
                           width: frame.crop.width * size.width, height: frame.crop.height * size.height)
         return ZStack {
@@ -458,8 +520,31 @@ struct FilmCanvas: View {
                     target.edge.map { FilmCanvasBorder(id: target.id, edge: $0) }
                 }
                 let highlighted = (active ?? hoveredBorder) == FilmCanvasBorder(id: frame.id, edge: edge)
+                let uncertain = unresolved.contains(edge)
+                let focused = uncertain && store.reviewTarget == FilmStore.ReviewTarget(frameID: frame.id, edge: edge)
                 let vertical = edge == .left || edge == .right
                 let position = Self.gripPosition(for: edge, in: rect, canvas: size)
+                if uncertain, let candidate = frame.detection, candidate.edges[edge] == .inferred {
+                    // Highlight only the excess beyond the transport slot. The
+                    // overlay belongs to the editor and never enters the renderer.
+                    Path { path in
+                        let slot = candidate.slot.cgRect
+                        let area: CGRect
+                        switch edge {
+                        case .left:
+                            area = CGRect(x: rect.minX, y: rect.minY, width: slot.minX * size.width - rect.minX, height: rect.height)
+                        case .right:
+                            let x = slot.maxX * size.width
+                            area = CGRect(x: x, y: rect.minY, width: rect.maxX - x, height: rect.height)
+                        case .top:
+                            area = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: slot.minY * size.height - rect.minY)
+                        case .bottom:
+                            let y = slot.maxY * size.height
+                            area = CGRect(x: rect.minX, y: y, width: rect.width, height: rect.maxY - y)
+                        }
+                        if area.size.width > 0 && area.size.height > 0 { path.addRect(area.intersection(rect)) }
+                    }.fill(Color.orange.opacity(focused ? 0.30 : 0.16))
+                }
                 // The inset grips remain visible and draggable when a full-size crop meets the canvas edge.
                 if rect.width >= 40 && rect.height >= 40 {
                     Capsule().fill(highlighted ? .yellow : .white)
@@ -467,7 +552,7 @@ struct FilmCanvas: View {
                         .frame(width: vertical ? 6 : 30, height: vertical ? 30 : 6)
                         .position(position)
                 }
-                if highlighted {
+                if highlighted || uncertain {
                     Path { path in
                         switch edge {
                         case .left, .right:
@@ -479,7 +564,9 @@ struct FilmCanvas: View {
                             path.move(to: CGPoint(x: rect.minX, y: y))
                             path.addLine(to: CGPoint(x: rect.maxX, y: y))
                         }
-                    }.stroke(.yellow, lineWidth: 3)
+                    }.stroke(highlighted ? Color.yellow : Color.orange,
+                             style: StrokeStyle(lineWidth: highlighted || focused ? 3 : 2,
+                                                dash: highlighted || focused ? [] : [3, 3]))
                 }
             }
         }

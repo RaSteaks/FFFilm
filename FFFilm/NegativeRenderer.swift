@@ -26,6 +26,22 @@ nonisolated struct NegativeBase: Sendable, Equatable {
     let uneven: Bool
 }
 
+/// Common statistics for a nonempty, unclipped linear-light patch. The
+/// desktop detector rejects unstable patches. Manual inversion warns instead.
+nonisolated struct FilmBaseStatistics {
+    let median: Double
+    let noise: Double
+    let spread: Double
+
+    init(sorted values: [Double]) {
+        let center = values[values.count / 2]
+        let deviations = values.map { abs($0 - center) }.sorted()
+        median = center
+        noise = max(0.0001, deviations[deviations.count / 2] * 1.4826)
+        spread = values[values.count * 9 / 10] - values[values.count / 10]
+    }
+}
+
 nonisolated enum FilmPreviewInput: String, CaseIterable, Sendable {
     case colorNegative, monochromeNegative, slide, scene
 
@@ -46,6 +62,15 @@ nonisolated enum FilmPreviewInput: String, CaseIterable, Sendable {
 nonisolated enum FilmExportContent: Sendable {
     case original
     case positive(NegativeBase, monochrome: Bool = false)
+}
+
+/// Freeze the selected style before awaiting a file operation or Photos permission.
+nonisolated enum NegativeExportStyle: Sendable {
+    case standard
+    #if os(iOS)
+    case sourceSignal
+    case film(CameraFilmLook, strength: Double)
+    #endif
 }
 
 /// A source owns a private file copy until every preview/export job releases it.
@@ -76,9 +101,13 @@ nonisolated final class NegativeFilePixels: @unchecked Sendable {
     let space: CGColorSpace
     let transform: CGAffineTransform
     let image: CIImage
-    init(cg: CGImage, space: CGColorSpace, orientation: Int32) {
+    private let decode: ((CGImage) -> CIImage)?
+    // Only verified FFFilm camera TIFFs supply this linear-light decoder.
+    var isSceneReferred: Bool { decode != nil }
+    init(cg: CGImage, space: CGColorSpace, orientation: Int32, decode: ((CGImage) -> CIImage)? = nil) {
+        self.decode = decode
         self.cg = cg; self.space = space
-        let raw = CIImage(cgImage: cg, options: [.colorSpace: space])
+        let raw = decode?(cg) ?? CIImage(cgImage: cg, options: [.colorSpace: space])
         let rotation = raw.orientationTransform(forExifOrientation: orientation)
         let oriented = raw.transformed(by: rotation)
         let translation = CGAffineTransform(translationX: -oriented.extent.minX, y: -oriented.extent.minY)
@@ -89,7 +118,7 @@ nonisolated final class NegativeFilePixels: @unchecked Sendable {
         let rawRect = rect.applying(transform.inverted()).integral.intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
         let topRect = CGRect(x: rawRect.minX, y: CGFloat(cg.height) - rawRect.maxY, width: rawRect.width, height: rawRect.height)
         guard let crop = cg.cropping(to: topRect) else { return CIImage.empty() }
-        return CIImage(cgImage: crop, options: [.colorSpace: space])
+        return (decode?(crop) ?? CIImage(cgImage: crop, options: [.colorSpace: space]))
             .transformed(by: CGAffineTransform(translationX: rawRect.minX, y: rawRect.minY))
             .transformed(by: transform).cropped(to: rect)
     }
@@ -116,19 +145,25 @@ nonisolated final class NegativeFilePixels: @unchecked Sendable {
         let height = max(1, Int((image.extent.height * scale).rounded()))
         let sx = CGFloat(width) / image.extent.width, sy = CGFloat(height) / image.extent.height
         let rowBytes = width * 8
+        // Bound work by the source footprint before signal decoding or inversion.
+        // Normal files need fewer synchronous readbacks. An 85 MP scan at
+        // fit-to-screen scale retains the existing 64-row low-memory path.
+        let sourceRows = 3_145_728 / image.extent.width
+        let stripeRows = min(512, max(64, Int(sourceRows * sy / 64) * 64))
         var data = Data(count: rowBytes * height)
         try data.withUnsafeMutableBytes { bytes in
-            for start in stride(from: 0, to: height, by: 64) {
+            for start in stride(from: 0, to: height, by: stripeRows) {
                 try Task.checkCancellation()
-                let rows = min(64, height - start)
+                let rows = min(stripeRows, height - start)
                 let target = CGRect(x: 0, y: height - start - rows, width: width, height: rows)
                 // Include source neighbors for the reduction filter at stripe boundaries.
                 let sourceRect = target.applying(CGAffineTransform(scaleX: 1 / sx, y: 1 / sy))
                     .insetBy(dx: -2 / sx, dy: -2 / sy).integral.intersection(image.extent)
                 try autoreleasepool {
                     let tile = region(sourceRect)
-                    let converted = base.map { NegativePixels.positive(tile, base: $0, monochrome: monochrome) } ?? tile
-                    try NegativePixels.renderBitmap(converted.transformed(by: CGAffineTransform(scaleX: sx, y: sy)),
+                    let display = NegativePixels.displayInput(tile, base: base, monochrome: monochrome,
+                                                              sx: sx, sy: sy, sceneReferred: isSceneReferred)
+                    try NegativePixels.renderBitmap(display,
                                    context: context, toBitmap: bytes.baseAddress!.advanced(by: start * rowBytes), rowBytes: rowBytes,
                                    bounds: target, format: .RGBAh, colorSpace: NegativePixels.linear)
                 }
@@ -171,16 +206,15 @@ nonisolated enum NegativePixels {
         CIContext(options: [.workingColorSpace: linear, .workingFormat: CIFormat.RGBAf, .cacheIntermediates: false])
     }
 
-    /// Core Image's sRGB tone-curve filters make the inversion domain explicit.
-    /// RGB normalization happens in linear light, inversion in encoded sRGB.
-    static func positive(_ image: CIImage, base: NegativeBase, monochrome: Bool = false) -> CIImage {
+    /// Normalize the sampled base before inversion. No film look participates in calibration.
+    static func normalizedTransmission(_ image: CIImage, base: NegativeBase, monochrome: Bool) -> CIImage {
         let red = 1 / CGFloat(max(base.red, 0.000001))
         let green = 1 / CGFloat(max(base.green, 0.000001))
         let blue = 1 / CGFloat(max(base.blue, 0.000001))
         // Rec.709 luminance of base-normalized linear RGB gives one transmission value
         // for silver B&W film. Replicate it in all channels before the shared inversion.
         let gray = monochrome ? CIVector(x: 0.2126 * red, y: 0.7152 * green, z: 0.0722 * blue, w: 0) : nil
-        let normalized = image.applyingFilter("CIColorMatrix", parameters: [
+        return image.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": gray ?? CIVector(x: red, y: 0, z: 0, w: 0),
             "inputGVector": gray ?? CIVector(x: 0, y: green, z: 0, w: 0),
             "inputBVector": gray ?? CIVector(x: 0, y: 0, z: blue, w: 0)
@@ -188,17 +222,34 @@ nonisolated enum NegativePixels {
             "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
             "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)
         ])
+    }
+
+    /// RGB normalization happens in linear light, inversion in encoded sRGB.
+    static func positive(_ image: CIImage, base: NegativeBase, monochrome: Bool = false) -> CIImage {
+        let normalized = normalizedTransmission(image, base: base, monochrome: monochrome)
         let inverted = normalized.applyingFilter("CILinearToSRGBToneCurve")
             .applyingFilter("CIColorInvert").applyingFilter("CISRGBToneCurveToLinear")
+        // Opaque camera planes need no background. Transparent file edges still print white.
+        if image.isOpaque { return inverted.cropped(to: image.extent) }
         return inverted.composited(over: CIImage(color: .white).cropped(to: image.extent))
             .cropped(to: image.extent)
     }
 
-    static func preview(_ image: CIImage, base: NegativeBase? = nil, monochrome: Bool = false, context: CIContext, limit: CGFloat = 1800) throws -> CGImage {
-        let scale = min(1, limit / max(image.extent.width, image.extent.height))
-        // Convert before scaling so display and export sample the same nonlinear operation.
+    static func displayInput(_ image: CIImage, base: NegativeBase?, monochrome: Bool,
+                             sx: CGFloat, sy: CGFloat, sceneReferred: Bool = false) -> CIImage {
         let converted = base.map { positive(image, base: $0, monochrome: monochrome) } ?? image
-        let small = converted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard sx != 1 || sy != 1 else { return converted }
+        // CI may fuse this resize into the source sampler. Resolve a tagged
+        // TIFF's Log/HLG decoding or a negative's inversion at native pixels
+        // so interpolation averages linear light within each requested tile.
+        let pixels = sceneReferred || base != nil ? converted.insertingIntermediate(cache: false) : converted
+        return pixels.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+    }
+
+    static func preview(_ image: CIImage, base: NegativeBase? = nil, monochrome: Bool = false, context: CIContext,
+                        limit: CGFloat = 1800, sceneReferred: Bool = false) throws -> CGImage {
+        let scale = min(1, limit / max(image.extent.width, image.extent.height))
+        let small = displayInput(image, base: base, monochrome: monochrome, sx: scale, sy: scale, sceneReferred: sceneReferred)
         guard let result = context.createCGImage(small, from: small.extent.integral, format: .RGBAh, colorSpace: linear) else {
             throw NegativeFailure(key: "negative.error.render")
         }
@@ -226,26 +277,37 @@ nonisolated enum NegativePixels {
         let count = Int(bounds.width * bounds.height)
         var pixels = [Float](repeating: 0, count: count * 4)
         context.render(small, toBitmap: &pixels, rowBytes: Int(bounds.width) * 16, bounds: bounds, format: .RGBAf, colorSpace: linear)
-        var channels = [[Float](), [Float](), [Float]()]
+        var colors: [SIMD3<Double>] = []
+        colors.reserveCapacity(count)
         var clipped = 0
         for index in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = pixels[index + 3]
             guard alpha > 0.99 else { continue }
-            let values = (0..<3).map { pixels[index + $0] / alpha }
-            guard values.allSatisfy({ $0.isFinite }) else { continue }
-            if values.contains(where: { $0 >= 0.995 || $0 <= 0.00001 }) { clipped += 1 }
-            for c in 0..<3 { channels[c].append(values[c]) }
+            let color = SIMD3(pixels[index], pixels[index + 1], pixels[index + 2]) / alpha
+            guard color.x.isFinite, color.y.isFinite, color.z.isFinite else { continue }
+            if color.max() >= 0.995 || color.min() <= 0.00001 { clipped += 1 }
+            colors.append(SIMD3<Double>(color))
         }
-        guard channels[0].count >= 32, channels[0].count >= count * 3 / 4 else { throw NegativeFailure(key: "negative.error.sampleBounds") }
-        guard clipped < max(1, channels[0].count / 50) else { throw NegativeFailure(key: "negative.error.sampleClipped") }
-        var means: [Float] = [], uneven = false
-        for values in channels {
-            let sorted = values.sorted(), trim = values.count / 10
+        guard colors.count >= 32, colors.count >= count * 3 / 4 else { throw NegativeFailure(key: "negative.error.sampleBounds") }
+        // Compare against 2% before rounding: one speck in an 8×8 patch is only 1.56%.
+        guard clipped * 50 < colors.count else { throw NegativeFailure(key: "negative.error.sampleClipped") }
+        let stats = (0..<3).map { channel in FilmBaseStatistics(sorted: colors.map { $0[channel] }.sorted()) }
+        // Discard dust/lettering as RGB triplets so the three channel means
+        // describe the same physical pixels. Preserve the original spread warning.
+        let clean = colors.filter { color in
+            (0..<3).allSatisfy { abs(color[$0] - stats[$0].median) <= max(0.004, 4 * stats[$0].noise) }
+        }
+        let stable = clean.count >= 32 && clean.count * 4 >= colors.count * 3
+        let selected = stable ? clean : colors
+        var means = SIMD3<Float>()
+        var uneven = !stable || clean.count * 10 < colors.count * 9
+        for channel in 0..<3 {
+            let sorted = selected.map { $0[channel] }.sorted(), trim = selected.count / 10
             let middle = sorted[trim..<(sorted.count - trim)]
-            let mean = middle.reduce(0, +) / Float(middle.count)
+            let mean = middle.reduce(0, +) / Double(middle.count)
             guard mean > 0.0001 else { throw NegativeFailure(key: "negative.error.sampleClipped") }
-            uneven = uneven || (sorted[sorted.count * 9 / 10] - sorted[sorted.count / 10]) / mean > 0.25
-            means.append(mean)
+            uneven = uneven || stats[channel].spread / mean > 0.25
+            means[channel] = Float(mean)
         }
         return NegativeBase(red: means[0], green: means[1], blue: means[2], uneven: uneven)
     }
@@ -253,6 +315,9 @@ nonisolated enum NegativePixels {
 
 /// Serial file work prevents concurrent full-resolution decoding and export jobs.
 actor NegativeRenderer {
+    #if os(iOS)
+    private let film = FilmPhotoRenderer()
+    #endif
     // Actor-isolated first use avoids GPU initialization on the caller's UI thread.
     private var renderContext: CIContext?
     private var context: CIContext {
@@ -360,12 +425,18 @@ actor NegativeRenderer {
             decoded = buffered
         }
         try Task.checkCancellation()
-        let filePixels = NegativeFilePixels(cg: decoded, space: space, orientation: orientation)
+        let decoder: ((CGImage) -> CIImage)?
+        #if os(iOS)
+        decoder = type == UTType.tiff.identifier && depth == 16 ? CameraColor.originalDecoder(tiff: tiff) : nil
+        #else
+        decoder = nil
+        #endif
+        let filePixels = NegativeFilePixels(cg: decoded, space: space, orientation: orientation, decode: decoder)
         let image = filePixels.image
         let preview = try filePixels.preview(context: context)
         try Task.checkCancellation()
         committed = true
-        return NegativeAsset(image: image, preview: preview, assumesSRGB: assumed, fileURL: owned, filePixels: filePixels, sourceName: sourceName)
+        return NegativeAsset(image: image, preview: preview, assumesSRGB: assumed && decoder == nil, fileURL: owned, filePixels: filePixels, sourceName: sourceName)
     }
 
     func sample(_ asset: NegativeAsset, point: CGPoint) throws -> NegativeBase {
@@ -387,7 +458,8 @@ actor NegativeRenderer {
         // Pad outside the source instead of shifting the loupe's center away from the crosshair.
         let crop = asset.region(rect.intersection(extent))
             .composited(over: CIImage(color: .black).cropped(to: rect)).cropped(to: rect)
-        return try NegativePixels.preview(crop, context: context, limit: 360)
+        return try NegativePixels.preview(crop, context: context, limit: 360,
+                                          sceneReferred: asset.filePixels?.isSceneReferred == true)
     }
 
     /// The original file preview at a zoom-demanded display tier; camera assets have no file pixels.
@@ -404,31 +476,85 @@ actor NegativeRenderer {
         return try NegativePixels.preview(asset.image, base: base, monochrome: monochrome, context: context, limit: CGFloat(max(asset.width, asset.height)))
     }
 
-    func export(_ asset: NegativeAsset, content: FilmExportContent, format: NegativeFormat, name: String? = nil, progress: (@Sendable (Double) -> Void)? = nil) throws -> URL {
+    func export(_ asset: NegativeAsset, content: FilmExportContent, format: NegativeFormat, name: String? = nil,
+                style: NegativeExportStyle = .standard, progress: (@Sendable (Double) -> Void)? = nil) throws -> URL {
         try Task.checkCancellation()
         try checkMemory(width: asset.width, height: asset.height, bytesPerPixel: 4)
         let proposed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let stem = proposed.flatMap { $0.isEmpty ? nil : $0 } ?? asset.sourceName.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "Camera"
         // A single safe filename keeps the source association without borrowing the source's directory.
         let safe = String(stem.unicodeScalars.filter { !CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\")).contains($0) }.prefix(42))
-        let suffix: String
+        var suffix: String
         let preserveAlpha: Bool
+        let sceneReferred: Bool
         switch content {
-        case .original: suffix = "original"; preserveAlpha = format != .jpg
-        case .positive: suffix = "positive"; preserveAlpha = false
+        case .original:
+            sceneReferred = asset.filePixels?.isSceneReferred == true
+            suffix = sceneReferred ? "sdr" : "original"
+            preserveAlpha = format != .jpg
+        case .positive:
+            suffix = "positive"; preserveAlpha = false
+            sceneReferred = false
         }
+        #if os(iOS)
+        let padding: CGFloat
+        if case .sourceSignal = style {
+            guard sceneReferred && format == .tiff else { throw NegativeFailure(key: "negative.error.export") }
+            suffix = "signal"
+            padding = 0
+        } else if case .film(let look, let strength) = style, let stock = look.stock, strength > 0 {
+            suffix = stock.rawValue
+            let frameSize = asset.image.extent.size
+            let development = stock == .gold200 ? FilmNegativeResponse.padding(frameSize: frameSize) : 0
+            padding = FilmHalation.padding(stock: stock, frameSize: frameSize) + development
+        } else {
+            padding = 0
+        }
+        #else
+        let padding: CGFloat = 0
+        #endif
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe)-\(suffix)-\(UUID().uuidString).\(format.rawValue)")
         do {
+            #if os(iOS)
+            if case .sourceSignal = style {
+                guard let pixels = asset.filePixels, let source = asset.fileURL else {
+                    throw NegativeFailure(key: "negative.error.export")
+                }
+                try CameraColor.exportSignal(pixels.cg, source: source, to: output)
+                try Task.checkCancellation()
+                progress?(1)
+                return output
+            }
+            #endif
             // A disk-backed raster avoids allocating one giant output bitmap/GPU surface.
             // The image supplies the oriented extent; each stripe supplies its own source pixels.
             try NegativeRaster.write(asset.image, context: context, format: format, preserveAlpha: preserveAlpha, to: output, progress: progress) { rect in
-                let tile = asset.region(rect)
+                // Halation and development need neighbouring rows. Grain
+                // and the output crop stay in full-frame coordinates.
+                let sourceRect = padding > 0 ? rect.insetBy(dx: 0, dy: -padding).intersection(asset.image.extent) : rect
+                let tile = asset.region(sourceRect)
+                var positive: CIImage
                 switch content {
                 case .positive(let base, let monochrome):
-                    return NegativePixels.positive(tile, base: base, monochrome: monochrome)
+                    positive = NegativePixels.positive(tile, base: base, monochrome: monochrome)
                 case .original:
-                    return format == .jpg ? tile.composited(over: CIImage(color: .white).cropped(to: rect)) : tile
+                    positive = tile
                 }
+                #if os(iOS)
+                if case .film(let look, let strength) = style {
+                    positive = try self.film.applyLook(look, to: positive, strength: strength, frameSize: asset.image.extent.size,
+                                                       quality: .finalPhoto, sceneReferred: sceneReferred)
+                } else if sceneReferred {
+                    positive = CameraColor.sdrImage(positive)
+                }
+                #endif
+                // Composite only the finished image. Transparent slide edges
+                // cannot light up adjacent pixels in the exposure simulation.
+                let cropped = positive.cropped(to: rect)
+                if format == .jpg && !cropped.isOpaque {
+                    return cropped.composited(over: CIImage(color: .white).cropped(to: rect))
+                }
+                return cropped
             }
             try Task.checkCancellation()
             return output

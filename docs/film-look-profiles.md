@@ -1,20 +1,34 @@
-# iOS 胶片模拟的型号预设
+# 胶片模拟共用配方
 
-这四个预设根据柯达公开的感光特性图计算影调。在「胶片模拟」中，可为负片预选型号。确认片基后先反转负片，再应用所选型号曲线。反转片和普通场景直接以原像为输入。「标准」档或 0% 强度显示基础画面，100% 强度应用完整曲线。「对照原图」可暂时查看处理前的输入，返回模拟后保留此前的风格与强度。片基采样读取原图，导出保留完整画幅的校准正片或反转片原像。
+「拍摄」与「胶片模拟」的胶片色彩均由 [FilmPhotoRenderer.develop](../FFFilm/FilmCamera/FilmPhotoRenderer.swift) 处理。两处共用 [GOLD 200 分层配方](gold200-negative.md)和[显影、印相与颗粒数据](../FFFilm/FilmCamera/FilmDensity.plist)。完整型号、输入变换和生成命令见[胶片相机说明](film-camera.md)。缓存范围、显影公式、取景档位与测量方法见[渲染设计与性能验证](film-simulation-performance.md)。
 
-| 预设 | 特性图与取样条件 | 映射方式 |
-| --- | --- | --- |
-| PORTRA 400 | 第 4 页，日光，Status M，图示参考 log H 为 −1.44。[柯达 E-4050，2025 年版](https://kodakprofessional.com/sites/default/files/2025-07/e4050.pdf#page=4) | 分别读取 R、G、B 密度曲线，减去各通道的低曝光密度基线，模拟负片转为可观看的正像。 |
-| EKTAR 100 | 第 4 页，日光，Status M，图示参考 log H 为 −0.84。[柯达 E-4046](https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4046_ektar_100.pdf#page=4) | 使用 EKTAR 自身的三层密度读数，沿用与 PORTRA 相同的虚拟印相条件，方便比较。 |
-| EKTACHROME E100 | 第 3 页，日光 1/100 秒，E-6，Status A。[柯达 E-4000](https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4000_ektachrome_100.pdf#page=3) | 各通道的密度换算为透射率，并对齐中灰。真实反转片在 0% 强度时直接显示原像。 |
-| TRI-X 400 | 第 8 页左上图，400TX 35 mm，D-76 大罐、20 °C、8 分钟，每分钟搅动，漫射视觉密度。[柯达 F-4017，2016 年版](https://www.kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/f4017_TriX.pdf#page=8) | 先取线性 Rec. 709 亮度，再映射到这条单通道曲线。 |
+## 从工作台到胶片引擎
 
-## 从技术图到屏幕
+FFFilm 的 16 位 TIFF 原片在软件标记和输入信号描述同时匹配时按 Apple Log 2、第一代 Log 或 HLG 解码。预览先在原始像素上解码，再在线性光中缩小，保留高反差细纹的平均亮度。这些原片在解码后保留真实高光，预览和导出都跳过普通照片的截白补偿。普通扫描件继续使用嵌入的 ICC 色彩描述。元数据被其他软件移除后，无法从像素值可靠推断 Log 类型。
 
-脚本内置的密度数据取自上述 PDF 的矢量曲线。取样间隔为 0.25 log H，输入表保留两位小数。以线性 18% 灰作为参考曝光，其他输入按与中灰的亮度比换算到 log H。两个彩负型号使用其图中的参考曝光。E100 和 TRI-X 的中灰位置分别选 −0.84 和 −1.44，以便在同一取景画面切换时保持中灰稳定。
+1. 彩色负片和黑白负片仍使用原图采样片基。确认后在线性 sRGB 中归一化透射率，再按原来的 sRGB 反转规则生成正像。反转片和普通场景使用原图作为起点。
+2. 标准档、0% 强度及取样时跳过胶片模拟。临时对照只切换显示，不改变已选配方。
+3. 工作台将正像经线性 BT.2020 转成 Apple Gamut。相机四种输入也转换到同一原色。GOLD 200 先估计各层曝光，在感光层中计算返射和显影抑制。其余配方在线性光中计算色适应和扩散，之后才用 Apple Log 2 坐标查显影密度。所有胶卷先加入密度颗粒，再印相或透射扫描。扫描件没有可靠的现场光源测量，800T 默认使用 3200 K 中性参考。
+4. 工作台在线性 sRGB 空间混合标准和模拟结果。静态文件在同一显示尺寸和胶卷下可复用全强度结果，实时帧逐帧处理。强度仍按各选项独立记忆。负片与反转片以完整尺寸保存当前效果。大图按原图坐标分块读取，扩散滤镜使用带重叠的邻域，写出前只保留当前条带。工具不加相框，不推进相机卷号。
 
-对负片，脚本以共同的虚拟印相反差 1.65 把密度差转换到正像亮度，扣除低曝光端基线并把参考灰标定到 0.18。反转片使用透射率换算。输出高于 0.75 的部分以平滑曲线渐近屏幕白点。这些中灰、虚拟印相和亮部压缩参数是 FFFilm 的显示选择。密度图来自指定冲洗条件；灯箱光谱、相机处理、真实相纸、颗粒和光晕都会影响实拍或冲印结果。预设适合比较影调，色彩表现属于 RGB 近似。
+## 原始信号与显示变换
 
-每款曲线离线生成 257 个等距 sRGB 码值的三通道 Float32 查找表，随程序编译。Core Image 在 sRGB 域进行表内插值，强度在工作空间的线性亮度中混合原图与变换结果。预览在本地运行。
+带有完整 FFFilm 标记的 Log / HLG TIFF 以反转片打开时，导出菜单另列“导出原始信号（TIFF）”。该入口保留 16 位码值、信号标识、方向和可用的曝光时间与 ISO，忽略当前胶卷与强度，不复制 GPS 等无关元数据。文件会重新封装，不能据此假设与输入文件逐字节相同。
 
-在仓库根目录运行 `python3 script/generate_film_look_tables.py --check` 可校验内置 LUT 是否与源码中的数据一致。更新取样数据后运行 `python3 script/generate_film_look_tables.py` 重新生成。[取样数据与生成脚本](../script/generate_film_look_tables.py)
+标准预览、常规 TIFF / PNG / JPG 和相册使用 SDR 画面。标准端点先在扩展线性 sRGB 中取像素最大分量 p。p ≤ 0.65 时保持原值，以上采用平滑肩部 `y = 1 − 0.35 / √(1 + 2(p − 0.65)/0.35)`。RGB 共用增益 y/p，最后限制在显示范围。这是显示策略，不改变相机信号或负片标定。胶片端点始终使用保留超白的原始场景光显影。中间强度在线性光中混合这两个端点。
+
+反转片在显影前解除 Alpha 预乘，显影后恢复覆盖率。TIFF、PNG 保留覆盖率。JPG 仅在混合完成后加白底，避免白色参与曝光与返射。负片片基取样及反转继续沿用原来的算法。
+
+## 旧风格映射
+
+| 旧选项 | 共用配方 |
+| --- | --- |
+| 柔和彩负 | PORTRA 400 |
+| 鲜艳反转片 | EKTACHROME E100 |
+| 经典黑白 | TRI-X 400 |
+| [PORTRA 400](https://kodakprofessional.com/sites/default/files/2025-07/e4050.pdf) | 同名负片及 Portra Endura 相纸 |
+| [EKTAR 100](https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4046_ektar_100.pdf) | 同名负片及 Supra Endura 相纸 |
+| [EKTACHROME E100](https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4000_ektachrome_100.pdf) | 反转片透射扫描，与相机共用 E100 |
+| [TRI-X 400](https://www.kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/f4017_TriX.pdf#page=8) | 根据 400TX 曲线近似黑白显影，使用 spektrafilm 印相与扫描阶段 |
+
+TRI-X 缺少上游同名模型。保留原工程对柯达 F-4017 第 8 页曲线的采样，参考条件为 D-76 大罐、20 °C、8 分钟。以线性亮度 Y 同时驱动显影和颗粒。将去除片基的视觉密度等量输入三层印相通道。借用 Portra Endura 印相参考后取中性亮度，颗粒共用单通道。此近似不代表真实黑白相纸的测量结果。

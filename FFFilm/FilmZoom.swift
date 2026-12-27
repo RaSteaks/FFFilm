@@ -60,6 +60,8 @@ nonisolated struct FilmCanvasIdentity: Equatable {
     let sourceGeneration: Int
     let showStrip: Bool
     let frameID: UUID?
+    // Only explicit review jumps should recenter an already zoomed strip.
+    var reviewRevision = 0
 }
 
 /// AppKit owns scroll offsets and desktop input only; FilmStore owns the zoom and remembered region.
@@ -78,7 +80,7 @@ struct FilmCanvasScrollView<Content: View>: NSViewRepresentable {
         view.update(content: AnyView(content.frame(width: layout.contentSize.width, height: layout.contentSize.height)),
                     layout: layout, zoom: store.zoom,
                     identity: FilmCanvasIdentity(sourceGeneration: store.sourceGeneration, showStrip: strip,
-                                                 frameID: strip ? nil : store.selected),
+                                                 frameID: strip ? nil : store.selected, reviewRevision: store.reviewRevision),
                     center: store.canvasCenter)
     }
 

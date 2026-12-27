@@ -259,10 +259,15 @@ struct FilmExportTests {
             let job = batch.exportController
             batch.openExport(scope: .current); job.settings.scope = .checked
             job.setDirectory(directory); job.confirm(); job.didDismiss()
+            // Save before the worker publishes. A later delivery needs another save.
+            batch.save()
+            #expect(!batch.hasUnsavedExportChanges)
             await job.task?.value
             #expect(job.job?.completedCount == 1)
+            #expect(batch.hasUnsavedExportChanges)
             #expect(roll.status.contains("1/3"))
             batch.save()
+            #expect(!batch.hasUnsavedExportChanges)
             let batchURL = try #require(batch.projectURL)
             var saved = try JSONDecoder().decode(FilmBatchDocument.self, from: Data(contentsOf: batchURL))
             #expect(saved.entries[0].selection == [first.id] && saved.lastExport?.completedCount == 1)
@@ -289,6 +294,11 @@ struct FilmExportTests {
             #expect(recovery.job?.pendingCount == 1 && recovery.canResume)
             recovery.resume(); await recovery.task?.value
             #expect(recovery.job?.completedCount == 1 && FileManager.default.fileExists(atPath: output.path))
+            let moved = try #require(reopened.activeItem)
+            #expect(moved.status == filmText("已修改 · 需重新导出", "Modified · export again"))
+            // Restore the captured crop. The verified relocation alone is not a pixel change.
+            moved.store.change { $0.frames[0] = first }
+            #expect(moved.status.contains("1/3"))
             let published = try #require(CGImageSourceCreateWithURL(output as CFURL, nil))
             #expect(CGImageSourceCreateImageAtIndex(published, 0, nil)?.width == 64)
         }
@@ -326,6 +336,55 @@ struct FilmExportTests {
         #expect(await job.checkPublishedFiles(at: directory, language: .english)?.first?.status == .pending)
     }
 
+    @Test func undoRemovalAfterRecheckMergesOnlyTheMissingScan() async throws {
+        try await withStore { store, directory in
+            let batch = FilmBatchStore()
+            defer { batch.closeSources() }
+            batch.autoDetect = false
+            let original = store.project.resolvedSourceURL
+            let second = directory.appendingPathComponent("other.tiff")
+            try FileManager.default.copyItem(at: original, to: second)
+            try #require(batch.appendScans([original, second]))
+            while batch.busy { try await Task.sleep(for: .milliseconds(10)) }
+            for item in batch.items { item.store.reviewed = true }
+            let removed = try #require(batch.activeID)
+            let controller = batch.exportController
+            batch.openExport(scope: .all)
+            controller.setDirectory(directory); controller.confirm(); controller.didDismiss()
+            await controller.task?.value
+            let saved = try #require(controller.job)
+            try #require(saved.completedCount == 2)
+            batch.onlyNeedsAttention = true
+            #expect(batch.visibleItems.isEmpty)
+
+            controller.restore(saved, authorizedDirectory: directory)
+            controller.cancelVerification()
+            #expect(batch.visibleItems.count == 2 && controller.verificationPaused)
+            batch.removeActive()
+            while batch.busy { try await Task.sleep(for: .milliseconds(10)) }
+            let survivor = try #require(saved.results.first { $0.item.sourceID != removed })
+            let survivorID = try #require(survivor.item.sourceID)
+            try FileManager.default.removeItem(at: directory.appendingPathComponent(survivor.item.fileName))
+            controller.verifyPublishedFiles()
+            await controller.verificationTask?.value
+            try #require(controller.job?.pendingCount == 1 && controller.canResume)
+
+            batch.undoRemoval()
+            while batch.busy { try await Task.sleep(for: .milliseconds(10)) }
+            let restored = try #require(controller.job)
+            #expect(restored.id == saved.id && restored.sources == saved.sources)
+            #expect(restored.results.map(\.item) == saved.results.map(\.item))
+            let originalResult = try #require(saved.results.first { $0.item.sourceID == removed })
+            #expect(restored.results.contains(originalResult))
+            #expect(restored.results.first(where: { $0.id == survivor.id })?.status == .pending)
+            #expect(controller.verificationPaused && !controller.canResume && !controller.canRetry)
+            controller.verifyPublishedFiles()
+            await controller.verificationTask?.value
+            #expect(controller.canResume && controller.job?.completedCount == 1)
+            #expect(batch.visibleItems.map(\.id) == [survivorID])
+        }
+    }
+
     @Test func batchRecoveryRetainsSurvivingScansAndResetsDestinationOnNewExport() async throws {
         try await withStore { store, directory in
             let batch = FilmBatchStore()
@@ -343,6 +402,25 @@ struct FilmExportTests {
             var saved = try #require(controller.job)
             try #require(saved.pendingCount == 2)
             let removed = try #require(batch.activeID)
+            // Stop before yielding the main actor, then restart the same job while
+            // its first worker is still winding down. Neither action publishes files.
+            let failed = try #require(saved.results.firstIndex { $0.item.sourceID == removed })
+            saved.results[failed].status = .failed("Interrupted delivery")
+            controller.restore(saved, authorizedDirectory: directory)
+            let interrupted = try #require(controller.verificationTask)
+            #expect(batch.busy && !batch.canSave)
+            controller.cancelVerification()
+            #expect(!batch.busy && batch.canSave && controller.verificationPaused)
+            #expect(controller.directory == nil && controller.job == saved)
+            #expect(!controller.canResume && !controller.canRetry)
+            controller.resume(); controller.retryFailed()
+            #expect(!controller.isRunning && controller.job == saved)
+            controller.verifyPublishedFiles()
+            let recheck = try #require(controller.verificationTask)
+            await interrupted.value
+            await recheck.value
+            #expect(!controller.needsVerification && controller.canRetry && controller.canResume)
+            #expect(controller.directory == directory && controller.job == saved)
             batch.removeActive()
             while batch.busy { try await Task.sleep(for: .milliseconds(10)) }
             #expect(controller.job?.pendingCount == 1 && controller.job?.sources[removed] == nil)
@@ -356,6 +434,7 @@ struct FilmExportTests {
             saved.directoryBookmark = nil
             controller.restore(saved)
             #expect(controller.needsRecoveryDirectory && controller.job?.pendingCount == 1)
+            #expect(controller.directory == nil && controller.freeBytes == nil)
             #expect(controller.job?.sources[removed] == nil)
             batch.openExport(scope: .all)
             controller.setDirectory(directory); controller.confirm(); controller.didDismiss()
@@ -363,6 +442,16 @@ struct FilmExportTests {
             #expect(!controller.needsRecoveryDirectory && controller.canResume)
             controller.resume(); await controller.task?.value
             #expect(controller.job?.completedCount == 1 && controller.job?.failedCount == 0)
+            // The replacement job has a different identity. Undo restores the
+            // scan in the editor without adding the previous job's failed row.
+            let replacement = try #require(controller.job)
+            batch.undoRemoval()
+            while batch.busy { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(batch.items.count == 2 && controller.job == replacement)
+            controller.restore(nil)
+            batch.openExport(scope: .all)
+            #expect(controller.directory == nil && controller.freeBytes == nil && !controller.canStart)
+            controller.dismiss(); controller.didDismiss()
         }
     }
 

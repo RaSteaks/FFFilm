@@ -1,0 +1,58 @@
+CameraStocksLog2.plist • FFFilm camera colour transforms
+
+Derived from spektrafilm by Andrea Volpato
+https://github.com/andreavolpato/spektrafilm
+Revision 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc (0.3.4)
+Licensed CC BY-SA 4.0 • https://creativecommons.org/licenses/by-sa/4.0/
+The complete upstream notice is in SPEKTRAFILM_LICENSE.txt.
+
+Modified by the FFFilm project. Sampled Apple Log 2 / Apple Gamut with 49 points
+per channel, using a print simulation for negatives and direct transmission
+for slides. The print-or-slide-v1 response preserves the simulated scan
+without a source mix, added highlight lift or creative colour adjustments.
+The tables store linear BT.2020 16-bit values in BGR iteration order with
+RGB channels. Each stock includes a 4096-sample grain envelope derived
+from the simulated cyan, magenta and yellow film densities.
+
+FUJIFILM 400 uses the ULTRAMAX 400 reference with Crystal Archive Type II.
+The CineStill 50D, 400D and 800T interpretations use VISION3 50D, 250D and
+500T with 2383. These four pairings are approximations. The generator
+and reproduction instructions are in script/generate_camera_stocks.py
+and docs/film-camera.md.
+
+The shared Apple Log 2 grid is projected into signed linear BT.2020
+before spectral simulation. Added PORTRA 400 with Portra Endura and
+EKTAR 100 with Supra Endura. TRI-X 400 uses approximated D-76 density
+samples from Kodak F-4017, printed via spektrafilm's calibrated colour
+paper model and reduced to neutral luminance. It is a fifth approximation.
+HLG, original Log, stills and positive images use the same Apple Gamut table.
+
+Gold200Response.plist • GOLD 200 development and Supra Endura printing
+
+Derived by the FFFilm project from Andrea Volpato's spektrafilm revision
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc, under CC BY-SA 4.0 as above.
+Generated separately by script/generate_gold200_response.py. Version 2
+replaces the first 49³ density table with spectral layer exposures from
+log1p-shaped linear Apple Gamut light. Each channel stores the square root
+of its fraction of peak exposure. Diffuse white and peak values are stored
+per layer. Two 256 × 3 Float32 density curves cover log10 exposure −3 to 4,
+normalized by each layer's density range. The unscaled DIR matrix includes
+the inhibition amount, with donor rows and receiver columns.
+
+The unchanged second 49³ table maps normalized CMY to the simulated Supra
+Endura scan in linear BT.2020. Both cubes store little-endian RGB16 triplets,
+first coordinate fastest. The unscaled dye and base spectra retain their
+common 400–700 nm range at 5 nm intervals as Float32 C, M, Y, base rows.
+
+FilmDensity.plist • v3 film density, printing and granularity
+
+Derived by the FFFilm project from Andrea Volpato's spektrafilm revision
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc, under CC BY-SA 4.0 as above.
+script/generate_film_density.py samples the developed dye coefficients
+on a 49³ Apple Log 2 grid and prints or scans a separate 33³ CMY grid
+for 11 colour stocks. GOLD 200 retains Gold200Response.plist. TRI-X
+uses the previous silver and paper approximation as two 1D curves.
+The 4096-sample density deviations are analytical estimates using the
+model's common particle settings and the colour profiles' sublayers.
+The four proxy profiles and TRI-X approximation listed above still apply.
+GrainField.plist is a shared synthetic texture from FFFilm's own generator.

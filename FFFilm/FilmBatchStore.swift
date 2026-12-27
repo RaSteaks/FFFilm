@@ -34,9 +34,25 @@ nonisolated struct FilmDelivery: Codable, Equatable {
     let inputSpace: String
     let inputProfile: Data?
     var frames: [UUID: FilmFrame] = [:]
+    init(project: FilmProject) {
+        sourcePath = project.sourcePath
+        identity = project.sourceIdentity
+        inputSpace = project.inputSpace
+        inputProfile = project.inputProfile
+    }
+
     func matches(_ project: FilmProject) -> Bool {
+        // Verified relocation changes the path only. Older projects still rely on that path.
         (identity.map { $0 == project.sourceIdentity } ?? (sourcePath == project.sourcePath))
             && inputSpace == project.inputSpace && inputProfile == project.inputProfile
+    }
+}
+
+// Re-evaluating confidence or adding provenance to a legacy frame changes
+// its editor state but not the requested output or the published pixels.
+private extension FilmFrame {
+    nonisolated func matchesOutput(_ other: FilmFrame) -> Bool {
+        id == other.id && name == other.name && crop == other.crop && rotation == other.rotation
     }
 }
 
@@ -48,14 +64,13 @@ final class FilmBatchItem: Identifiable {
     var delivery: FilmDelivery?
     func recordDelivery(_ frame: FilmFrame, project: FilmProject) {
         if delivery?.matches(project) != true {
-            delivery = FilmDelivery(sourcePath: project.sourcePath, identity: project.sourceIdentity,
-                                    inputSpace: project.inputSpace, inputProfile: project.inputProfile)
+            delivery = FilmDelivery(project: project)
         }
         delivery?.frames[frame.id] = frame
     }
     var coverage: String? {
         guard let delivery, delivery.matches(store.project) else { return nil }
-        let done = store.project.frames.filter { delivery.frames[$0.id] == $0 }.count
+        let done = store.project.frames.filter { delivery.frames[$0.id]?.matchesOutput($0) == true }.count
         return filmText("全卷已交帧", "Roll frames delivered") + " \(done)/\(store.project.frames.count)"
     }
     var profileAssigned = false
@@ -68,10 +83,13 @@ final class FilmBatchItem: Identifiable {
     var name: String { store.sourceFileName }
     var ready: Bool { initialized && !queued && !store.busy && !needsProfile && store.error == nil }
     var exportIssue: Bool {
-        store.workspace?.exportController.job?.results.contains { result in
+        guard let controller = store.workspace?.exportController, let job = controller.job,
+              job.sources[id] != nil else { return false }
+        if controller.needsVerification { return true }
+        return job.results.contains { result in
             guard result.item.sourceID == id else { return false }
             switch result.status { case .pending, .failed: return true; default: return false }
-        } ?? false
+        }
     }
     var status: String {
         if store.busy { return store.detecting ? filmText("正在识别", "Detecting") : filmText("正在加载", "Loading") }
@@ -80,6 +98,7 @@ final class FilmBatchItem: Identifiable {
         if queued { return filmText("等待处理", "Queued") }
         if !initialized { return filmText("等待加载", "Waiting to load") }
         if let controller = store.workspace?.exportController, let job = controller.job, job.sources[id] != nil {
+            if controller.needsVerification { return filmText("交付记录待核对", "Delivery record unverified") }
             let results = job.results.filter { $0.item.sourceID == id }
             if controller.isRunning {
                 return job.activeSourceID == id ? filmText("正在导出", "Exporting") : filmText("批次导出中", "Batch export running")
@@ -89,9 +108,8 @@ final class FilmBatchItem: Identifiable {
             }
             if results.contains(where: { $0.status == .pending }) { return filmText("导出未完成", "Export incomplete") }
             if results.contains(where: { $0.status == .succeeded }) {
-                if let source = job.sources[id], source.project.frames != store.project.frames
-                    || source.project.sourcePath != store.project.sourcePath || source.project.inputSpace != store.project.inputSpace
-                    || source.project.inputProfile != store.project.inputProfile {
+                if let source = job.sources[id], !source.project.frames.elementsEqual(store.project.frames, by: { $0.matchesOutput($1) })
+                    || !FilmDelivery(project: source.project).matches(store.project) {
                     return filmText("已修改 · 需重新导出", "Modified · export again")
                 }
                 let done = results.filter { $0.status == .succeeded }
@@ -148,19 +166,25 @@ final class FilmBatchStore {
     private var savedEntries: [FilmBatchDocument.Entry] = []
     private var savedExportRevision = 0
     private var savedOrganization: FilmFileOrganization?
-    private var queue: [(id: UUID, detect: Bool)] = []
-    private var removed: (item: FilmBatchItem, index: Int, previousJob: FilmExportJob?, exportRevision: Int)?
-    var canUndoRemoval: Bool { removed != nil }
+    // Batch membership is fixed while work is running, apart from appends.
+    // Pop a slice in constant time without searching the sidebar for each ID.
+    @ObservationIgnored private var queue: ArraySlice<(item: FilmBatchItem, detect: Bool)> = []
+    private var removed: (item: FilmBatchItem, index: Int, previousJob: FilmExportJob?,
+                          exportRevision: Int, wasUnverified: Bool)?
+    // Saving a progress snapshot is allowed mid-export. Restoring rows must
+    // wait until the worker has finished using its captured result indexes.
+    var canUndoRemoval: Bool { removed != nil && !exportController.isRunning }
     var activeItem: FilmBatchItem? { items.first { $0.id == activeID } }
     var activeStore: FilmStore { activeItem?.store ?? emptyStore }
     var blocksDocuments: Bool { presentingPanel || exportController.blocksDocument }
     var canAdd: Bool { !blocksDocuments && !switching && !exportController.isRunning && !cancellationRequested }
     var canSave: Bool { !exportController.isVerifying && !blocksDocuments && !queueRunning && !switching && !items.contains { $0.store.busy } }
     var busy: Bool { exportController.isVerifying || queueRunning || switching || exportController.isRunning || items.contains { $0.store.busy } }
+    var hasUnsavedExportChanges: Bool { exportController.revision != savedExportRevision }
     var dirty: Bool {
         // Cursor movement is navigation. Both levels of checkmarks determine the handoff scope.
         let current = items.map(\.entry)
-        return exportController.revision != savedExportRevision || current.count != savedEntries.count || organization != savedOrganization || zip(current, savedEntries).contains {
+        return hasUnsavedExportChanges || current.count != savedEntries.count || organization != savedOrganization || zip(current, savedEntries).contains {
             $0.id != $1.id || $0.checked != $1.checked || $0.delivery != $1.delivery || $0.selection != $1.selection || $0.project != $1.project || $0.reviewed != $1.reviewed || $0.profileAssigned != $1.profileAssigned
         }
     }
@@ -230,6 +254,7 @@ final class FilmBatchStore {
         guard !blocksDocuments, !switching, activeID != item.id else { return }
         let previous = activeItem
         activeID = item.id
+        if item.queued { prioritizeActiveScan() }
         switching = true
         activationTask = Task {
             // Keep at most one small, inactive source for A/B inspection. Large scans and
@@ -255,20 +280,31 @@ final class FilmBatchStore {
     }
     func detectChecked() { enqueue(checkedItems, detect: true) }
     func retry(_ item: FilmBatchItem) { enqueue([item], detect: autoDetect) }
+
+    // Finish the current import, then open the requested editor. Preserve the
+    // order of the remaining scans and the saved order of the sidebar.
+    private func prioritizeActiveScan() {
+        guard let activeID, let index = queue.firstIndex(where: { $0.item.id == activeID }),
+              index != queue.startIndex else { return }
+        let next = queue.remove(at: index)
+        queue.insert(next, at: queue.startIndex)
+    }
+
     private func enqueue(_ entries: [FilmBatchItem], detect: Bool) {
         guard !blocksDocuments, !exportController.isRunning else { return }
         for item in entries where !item.queued && !item.store.busy && !isExporting(item.store) {
             item.queued = true; item.store.batchQueued = true
-            queue.append((item.id, detect))
+            queue.append((item, detect))
         }
         guard !queue.isEmpty else { return }
+        prioritizeActiveScan()
         if queueRunning { total = completed + queue.count + 1; return }
         completed = 0; total = queue.count; cancellationRequested = false; queueRunning = true
         task = Task {
             while !queue.isEmpty && !Task.isCancelled {
-                let next = queue.removeFirst()
-                guard let item = items.first(where: { $0.id == next.id }) else { continue }
                 await activationTask?.value
+                guard !Task.isCancelled, let next = queue.popFirst() else { break }
+                let item = next.item
                 item.store.error = nil
                 do {
                     if !item.initialized {
@@ -307,7 +343,7 @@ final class FilmBatchStore {
                 completed += 1
             }
             for pending in queue {
-                if let item = items.first(where: { $0.id == pending.id }) { item.queued = false; item.store.batchQueued = false }
+                pending.item.queued = false; pending.item.store.batchQueued = false
             }
             queue.removeAll(); queueRunning = false; cancellationRequested = false; task = nil
             // A selected, previously loaded scan may have been waiting in the cancelled
@@ -404,15 +440,17 @@ final class FilmBatchStore {
         guard canSave, !exportController.isRunning, let item = activeItem,
               let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         removed?.item.releaseAccess()
-        removed = (item, index, exportController.removeSource(item.id), exportController.revision)
+        let wasUnverified = exportController.needsVerification
+        removed = (item, index, exportController.removeSource(item.id), exportController.revision, wasUnverified)
         items.remove(at: index); activeID = nil
         Task { await item.store.suspendSource() }
         if let next = items.first { select(next) }
     }
     func undoRemoval() {
-        guard canSave, let removed else { return }
+        guard canSave, canUndoRemoval, let removed else { return }
         items.insert(removed.item, at: min(removed.index, items.count)); self.removed = nil
-        exportController.undoSourceRemoval(previousJob: removed.previousJob, revisionAtRemoval: removed.exportRevision)
+        exportController.undoSourceRemoval(removed.item.id, previousJob: removed.previousJob, revisionAtRemoval: removed.exportRevision,
+                                           wasUnverified: removed.wasUnverified)
         select(removed.item)
     }
 

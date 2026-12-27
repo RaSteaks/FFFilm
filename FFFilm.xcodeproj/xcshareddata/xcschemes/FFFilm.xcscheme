@@ -79,6 +79,13 @@
             ReferencedContainer = "container:FFFilm.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <EnvironmentVariables>
+         <EnvironmentVariable
+            key = "FFFILM_CAMERA_FIXTURE"
+            value = "A1234567-1234-4567-8901-123456789ABC"
+            isEnabled = "NO">
+         </EnvironmentVariable>
+      </EnvironmentVariables>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"

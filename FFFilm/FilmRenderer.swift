@@ -1,5 +1,6 @@
 #if os(macOS)
 import CoreImage
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 import simd
@@ -7,12 +8,31 @@ import simd
 /// All decoding and rendering runs off the main actor. Only immutable snapshots cross this boundary.
 /// Error messages read the saved language instead of accessing the observable UI preference.
 actor FilmRenderer {
-    private let context = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!, .workingFormat: CIFormat.RGBAf, .cacheIntermediates: false])
+    // Empty windows, queued scans and metadata probes don't need a GPU context.
+    private var renderContext: CIContext?
+    private var context: CIContext {
+        if let renderContext { return renderContext }
+        let created = NegativePixels.context()
+        renderContext = created
+        return created
+    }
     private var source: CIImage?
     private var preview: CIImage?
     private var basePreview: CGImage?
-    private var detection: FilmDetectionResult?
+    // The editor can evict all bitmaps and still reuse coarse analysis. Match
+    // every input to layout and detection, including the actual color-managed
+    // pixels. A file path or the sampled source identity alone is insufficient.
+    private struct AnalysisKey: Equatable {
+        let sourceSize: CGSize
+        let physicalSize: CGSize?
+        let previewSize: CGSize
+        let pixels: SHA256.Digest
+    }
+    private var analysis: (key: AnalysisKey, layout: FilmLayout, result: FilmDetectionResult)?
     private var detectionPixels: (pixels: [UInt8], width: Int, height: Int)?
+    // Cache the automatic evidence separately. Clearing an incompatible manual
+    // sample restores the original segmentation without decoding the tiles again.
+    private var stripEvidence: (format: FilmFormat?, result: FilmDetectionResult, samples: [FilmBaseSample])?
     private var sourcePixels: NegativeFilePixels?
     private var sourceOrientation: Int32 = 1
     private var preparedSource = false
@@ -141,6 +161,7 @@ actor FilmRenderer {
         sourceOrientation = Int32(properties[kCGImagePropertyOrientation as String] as? Int ?? 1)
         sourcePixels = NegativeFilePixels(cg: cg, space: space, orientation: sourceOrientation)
         preparedSource = false
+        stripEvidence = nil
         refinedDetection = nil
         sourceIdentifier = UUID()
         performance = FilmPerformance()
@@ -151,23 +172,41 @@ actor FilmRenderer {
         // Classify from the bounded, oriented preview; no full-resolution analysis copy.
         let (pixels, width, height) = previewPixels()
         detectionPixels = (pixels, width, height)
-        let analysis = FilmFrameDetection.analyze(pixels: pixels, width: width, height: height, performance: &performance)
-        detection = analysis
-        let layout = FilmScanAnalysis.layout(width: Int(oriented.extent.width), height: Int(oriented.extent.height),
-            properties: properties, pixels: pixels, previewWidth: width, previewHeight: height, frames: analysis.splitFrames)
+        let length = max(oriented.extent.width, oriented.extent.height)
+        let cross = min(oriented.extent.width, oriented.extent.height)
+        let sourceWidth = Int(oriented.extent.width), sourceHeight = Int(oriented.extent.height)
+        let key = AnalysisKey(sourceSize: oriented.extent.size,
+            physicalSize: FilmScanAnalysis.physicalSize(properties: properties, width: sourceWidth, height: sourceHeight),
+            previewSize: CGSize(width: width, height: height), pixels: SHA256.hash(data: pixels))
+        let layout: FilmLayout
+        if let analysis, analysis.key == key {
+            layout = FilmScanAnalysis.measuredLayout(analysis.layout, frames: analysis.result.splitFrames, length: length, cross: cross)
+        } else {
+            let initial = FilmScanAnalysis.layout(width: sourceWidth, height: sourceHeight,
+                properties: properties, pixels: pixels, previewWidth: width, previewHeight: height, frames: [])
+            let pitches = FilmScanAnalysis.preferredPitches(layout: initial, override: nil, length: length, cross: cross)
+            let scaleToPreview = Double(max(width, height)) / length
+            let result = FilmFrameDetection.analyze(pixels: pixels, width: width, height: height, performance: &performance,
+                preferredPitches: pitches.map { $0 * scaleToPreview },
+                perforationPitch: initial.perforationPitch.map { $0 * length * scaleToPreview }, format: initial.format)
+            analysis = (key, initial, result)
+            layout = FilmScanAnalysis.measuredLayout(initial, frames: result.splitFrames, length: length, cross: cross)
+        }
         // A custom ICC can have no CGColorSpace name; retain its selected label then.
-        return SourceInfo(width: Int(oriented.extent.width), height: Int(oriented.extent.height), depth: cg.bitsPerComponent, hasProfile: profiled, isFFF: isFFF, profileName: space.name as String? ?? inputSpace, layout: layout)
+        return SourceInfo(width: sourceWidth, height: sourceHeight, depth: cg.bitsPerComponent, hasProfile: profiled, isFFF: isFFF, profileName: space.name as String? ?? inputSpace, layout: layout)
     }
 
     static func colorSpace(_ name: String) -> CGColorSpace {
         CGColorSpace(name: name == "Adobe RGB" ? CGColorSpace.adobeRGB1998 : name == "Linear sRGB" ? CGColorSpace.linearSRGB : name == "Display P3" ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!
     }
 
-    func close() {
-        source = nil; preview = nil; basePreview = nil; displayCache = nil; detection = nil
+    func close(keepingAnalysis: Bool = false) {
+        source = nil; preview = nil; basePreview = nil; displayCache = nil
+        if !keepingAnalysis { analysis = nil }
         detectionPixels = nil; sourcePixels = nil; refinedDetection = nil; preparedSource = false
+        stripEvidence = nil
         sourceIdentifier = UUID()
-        context.clearCaches()
+        renderContext?.clearCaches()
         if hasAccess { accessURL?.stopAccessingSecurityScopedResource() }
         accessURL = nil; hasAccess = false
     }
@@ -272,7 +311,8 @@ actor FilmRenderer {
 
     func detectFrameCandidates() throws -> FilmDetectionResult {
         try Task.checkCancellation()
-        return detection ?? FilmDetectionResult()
+        guard source != nil, let analysis else { return FilmDetectionResult() }
+        return analysis.result
     }
 
     func sampleFilmBase(at point: CGPoint) throws -> FilmBaseSample {
@@ -283,8 +323,9 @@ actor FilmRenderer {
             y: 1 - region.maxY / source.extent.height,
             width: region.width / source.extent.width, height: region.height / source.extent.height)
         let pixels = try readRegion(rect, maxWidth: 128, maxHeight: 128)
-        guard let sample = FilmBaseSample.estimate(pixels.colors,
-            position: source.extent.width >= source.extent.height ? point.x : point.y) else {
+        let horizontal = source.extent.width >= source.extent.height
+        guard let sample = FilmBaseSample.estimate(pixels.colors, position: horizontal ? point.x : point.y,
+                                                   crossPosition: horizontal ? point.y : point.x, isManual: true) else {
             throw NegativeFailure(key: "negative.error.sampleClipped")
         }
         return sample
@@ -296,78 +337,87 @@ actor FilmRenderer {
                       progress: @Sendable (FilmDetectionProgress) async -> Void) async throws -> FilmDetectionResult {
         try Task.checkCancellation()
         if let cache = refinedDetection, cache.options == options { return cache.result }
-        guard let extent = source?.extent, let previewData = detectionPixels, let original = detection else { return FilmDetectionResult() }
+        guard let extent = source?.extent, let previewData = detectionPixels, let analysis else { return FilmDetectionResult() }
+        let scanLayout = analysis.layout
         let identifier = sourceIdentifier
         let started = ContinuousClock.now
         defer { performance.record(.refinement, since: started) }
         try prepareSourcePixels()
         let horizontal = extent.width >= extent.height
-        let length = horizontal ? extent.width : extent.height
-        var result = original
-        if let sampled = options.base {
-            result = FilmFrameDetection.analyze(pixels: previewData.pixels, width: previewData.width,
-                height: previewData.height, performance: &performance, baseColor: sampled.encoded)
+        let length = Double(horizontal ? extent.width : extent.height)
+        let cross = Double(horizontal ? extent.height : extent.width)
+        let pitches = FilmScanAnalysis.preferredPitches(layout: scanLayout, override: options.format,
+                                                        length: length, cross: cross)
+        let format = options.format ?? scanLayout.format
+        let perforationPitch = format == .film135
+            ? scanLayout.perforationPitch.map { $0 * length } : nil
+        let previewScale = Double(max(previewData.width, previewData.height)) / length
+        let previewPitches = pitches.map { $0 * previewScale }
+        var result: FilmDetectionResult
+        var samples: [FilmBaseSample]
+        if let cached = stripEvidence, cached.format == options.format {
+            result = cached.result
+            samples = cached.samples
+        } else {
+            let overview: FilmDetectionResult
+            if format != scanLayout.format {
+                overview = FilmFrameDetection.analyze(pixels: previewData.pixels, width: previewData.width,
+                    height: previewData.height, performance: &performance, preferredPitches: previewPitches,
+                    perforationPitch: perforationPitch.map { $0 * previewScale }, format: format)
+            } else { overview = analysis.result }
+            result = try await analyzeStrip(overview, extent: extent, pitches: pitches,
+                perforationPitch: perforationPitch, format: format, preview: previewData, progress: progress)
+            try Task.checkCancellation()
+            guard identifier == sourceIdentifier else { throw CancellationError() }
+            samples = try baseSamples(result, extent: extent)
+            stripEvidence = (options.format, result, samples)
         }
-        if length > 3600 {
-            // Include several frame-widths of context and preserve pixel aspect ratio.
-            // Anisotropic 1800×256 tiles made physical gaps too wide for the detector's
-            // width/flank rules on high-resolution scans; tile ends never become cuts.
-            var gaps = result.gaps
-            let cross = horizontal ? extent.height : extent.width
-            let tileLength = min(length, max(1800, cross * 3.5)), stride = tileLength * 0.75
-            let count = Int(ceil(max(0, length - tileLength) / stride)) + 1
-            for index in 0..<count {
+        if let manual = options.base {
+            // Repeating scene stripes can corroborate one another. Compare the click
+            // with the nearest measured gap at the same transverse illumination.
+            let nearest = result.gaps.filter { $0.corroborated && !$0.inferred }.min {
+                abs($0.center - manual.position) < abs($1.center - manual.position)
+            }
+            let corrected = manual.encoded - (result.rails?.gradient ?? .zero) * (manual.crossPosition - 0.5)
+            let compatible = nearest.map { simd_distance($0.color, corrected) / sqrt(3) <= max(14, 2 * result.tolerance) }
+            if compatible != true {
+                let overview = FilmFrameDetection.analyze(pixels: previewData.pixels, width: previewData.width,
+                    height: previewData.height, performance: &performance, baseColor: manual.encoded,
+                    baseCrossPosition: manual.crossPosition,
+                    preferredPitches: previewPitches, perforationPitch: perforationPitch.map { $0 * previewScale },
+                    format: format)
+                // An empty assisted result also invalidates the old gaps. The
+                // editor keeps existing crops and reports insufficient evidence.
+                result = try await analyzeStrip(overview, extent: extent, pitches: pitches,
+                    perforationPitch: perforationPitch, format: format, manualBase: manual,
+                    preview: previewData, progress: progress)
                 try Task.checkCancellation()
                 guard identifier == sourceIdentifier else { throw CancellationError() }
-                let start = min(Double(index) * stride, max(0, length - tileLength))
-                let span = min(tileLength, length)
-                let rect = horizontal ? FilmRect(x: start / length, width: span / length)
-                    : FilmRect(y: start / length, height: span / length)
-                let tilePixels = try segmentPixels(rect, horizontal: horizontal)
-                let tile = FilmFrameDetection.analyze(pixels: tilePixels.pixels, width: tilePixels.width, height: tilePixels.height,
-                    performance: &performance, baseColor: options.base?.encoded)
-                // A tile boundary is arbitrary; only the whole scan may extrapolate pitch.
-                for gap in tile.gaps where !gap.inferred {
-                    let mapped = FilmDetectedGap(start: (start + gap.start * span) / length,
-                        end: (start + gap.end * span) / length, color: gap.color, corroborated: gap.corroborated, inferred: gap.inferred)
-                    let reference = options.base?.encoded ?? original.gaps.min {
-                        abs($0.center - mapped.center) < abs($1.center - mapped.center)
-                    }?.color
-                    // A tile can contain only a scene stripe, even when the full strip has
-                    // reliable gaps. Require compatible global base or independent local evidence.
-                    if let reference {
-                        guard simd_distance(reference, gap.color) / sqrt(3) <= 20 else { continue }
-                    } else if !gap.corroborated { continue }
-                    if let match = gaps.firstIndex(where: {
-                        max($0.start, mapped.start) <= min($0.end, mapped.end)
-                            || abs($0.center - mapped.center) * length <= 3
-                    }) {
-                        // Source-resolution measurements replace blurred whole-strip intervals.
-                        gaps[match] = mapped
-                    } else { gaps.append(mapped) }
-                }
-                await progress(FilmDetectionProgress(phase: .segments, completed: index + 1, total: count))
+                samples = try baseSamples(result, extent: extent)
             }
-            gaps.sort { $0.center < $1.center }
-            result = FilmFrameDetection.assemble(gaps: gaps, marginColor: options.base?.encoded,
-                pixels: previewData.pixels, width: previewData.width, height: previewData.height)
-            // A tightly cropped single frame may have no gaps at any scale.
-            if result.candidates.isEmpty { result = original }
+            samples.append(manual)
         }
-        var samples: [FilmBaseSample] = []
-        if let base = options.base { samples = [base] }
-        else {
-            for gap in result.gaps {
-                try Task.checkCancellation()
-                let span = max(1 / length, (gap.end - gap.start) * 0.4)
-                let rect = horizontal
-                    ? FilmRect(x: gap.center - span / 2, y: 0.4, width: span, height: 0.2)
-                    : FilmRect(x: 0.4, y: gap.center - span / 2, width: 0.2, height: span)
-                let region = try readRegion(rect, maxWidth: 64, maxHeight: 64)
-                if let sample = FilmBaseSample.estimate(region.colors, position: gap.center) { samples.append(sample) }
+        let model = FilmBaseModel(samples: samples)
+        // Measure the film aperture across the strip independently of each frame.
+        // Only paired rails inside the holder can support a second, tighter cut.
+        let railAperture: FilmFrameCandidate?
+        var railProfiles: [FilmCropEdge: FilmBaseModel] = [:]
+        if let background = result.scannerBackground, let margin = result.marginColor,
+           let rails = result.rails, simd_distance(background, margin) > 35 {
+            let inset = rails.fraction
+            let strip = horizontal ? FilmRect(y: inset, height: 1 - 2 * inset)
+                                   : FilmRect(x: inset, width: 1 - 2 * inset)
+            railAperture = FilmFrameDetection.fit(slot: strip, base: margin, tolerance: result.tolerance,
+                pixels: previewData.pixels, width: previewData.width, height: previewData.height,
+                minimumRays: 6, gradient: rails.gradient)
+            // Neither gap samples nor a manual click can establish a continuous
+            // side rail. Interpolate only between measurements of the same side.
+            let first: FilmCropEdge = horizontal ? .top : .left
+            let last: FilmCropEdge = horizontal ? .bottom : .right
+            for (edge, side) in [(first, inset), (last, 1 - inset)] {
+                railProfiles[edge] = FilmBaseModel(samples: samples.filter { !$0.isManual && $0.crossPosition == side })
             }
-        }
-        let model = FilmBaseModel(samples: samples.sorted { $0.position < $1.position })
+        } else { railAperture = nil }
         await progress(FilmDetectionProgress(phase: .base, completed: samples.count, total: samples.count))
         let scaleX = extent.width / Double(previewData.width)
         let scaleY = extent.height / Double(previewData.height)
@@ -376,7 +426,11 @@ actor FilmRenderer {
             guard identifier == sourceIdentifier else { throw CancellationError() }
             var candidate = result.candidates[index]
             let position = horizontal ? candidate.slot.x + candidate.slot.width / 2 : candidate.slot.y + candidate.slot.height / 2
-            let base = model.sample(at: position, fallback: candidate.base)
+            let adjacent = candidate.adjacentGaps(in: result.gaps, horizontal: horizontal)
+            var scores: [FilmCropEdge: Double] = [:], slopes: [FilmCropEdge: Double] = [:]
+            let span = horizontal ? candidate.slot.width : candidate.slot.height
+            let nearby = samples.filter { abs($0.position - position) <= span * 0.75 }
+            let baseSupport = nearby.isEmpty ? (samples.isEmpty ? 0.25 : 0.45) : min(1, 0.55 + Double(nearby.count) * 0.1)
             for edge in FilmCropEdge.allCases {
                 try Task.checkCancellation()
                 let vertical = edge == .left || edge == .right
@@ -384,34 +438,47 @@ actor FilmRenderer {
                 let dimension = vertical ? extent.width : extent.height
                 let scale = vertical ? scaleX : scaleY
                 let evidence = candidate.edges[edge] ?? .insufficient
-                guard evidence != .inferred else { continue }
-                guard evidence != .reliable || scale > 1.01 || options.base != nil || options.calibration != nil else { continue }
-                let slotOrigin = vertical ? candidate.slot.x : candidate.slot.y
-                let slotSize = vertical ? candidate.slot.width : candidate.slot.height
-                let cropOrigin = vertical ? candidate.crop.x : candidate.crop.y
-                let cropSize = vertical ? candidate.crop.width : candidate.crop.height
-                let boundary = lower ? cropOrigin : cropOrigin + cropSize
                 let scannerEdge = candidate.scannerEdges.contains(edge)
                 let sharedScannerEdge = scannerEdge && vertical != horizontal
+                let gap = adjacent[edge]
+                scores[edge] = evidence == .reliable ? 0.85 : 0
+                guard evidence != .inferred else { continue }
+                if gap?.corroborated == false { candidate.edges[edge] = .needsRefinement }
+                guard evidence != .reliable || scale > 1.01 || scannerEdge ||
+                        options.base != nil || options.calibration != nil else { continue }
+                let slotOrigin = vertical ? candidate.slot.x : candidate.slot.y
+                let slotSize = vertical ? candidate.slot.width : candidate.slot.height
+                let boundary = candidate.crop.position(of: edge)
+                let transverse = vertical != horizontal
+                let base = model.sample(at: gap?.center ?? position, crossPosition: transverse ? boundary : 0.5,
+                                        fallback: candidate.base)
                 let acrossSize = vertical ? candidate.slot.height * extent.height : candidate.slot.width * extent.width
+                let expected = candidate.expectedEdge(edge, horizontal: horizontal, options: options)
+                // Only the straightening component of a rotation conveys tilt.
+                // Core Image's positive rotation corrects a clockwise source tilt.
+                let angle = options.calibrationAngle.remainder(dividingBy: 90)
+                let calibratedSlope = (vertical ? -1.0 : 1.0) * tan(angle * .pi / 180)
+                let slopeHint = expected == nil ? gap?.slope : calibratedSlope
                 var radius = max(8 * scale, acrossSize * 0.04) / dimension
-                if let calibration = options.calibration {
-                    let crossEdge = vertical != horizontal
-                    let hintOrigin = vertical ? calibration.x : calibration.y
-                    let hintSize = vertical ? calibration.width : calibration.height
-                    let expected = crossEdge ? (lower ? hintOrigin : hintOrigin + hintSize)
-                        : slotOrigin + slotSize / 2 + (lower ? -hintSize / 2 : hintSize / 2)
-                    radius = max(radius, abs(expected - boundary) + 4 * scale / dimension,
-                                 abs(sin(options.calibrationAngle * .pi / 180)) * acrossSize / dimension)
+                if let expected {
+                    radius = min(slotSize * 0.24, max(radius, abs(expected - boundary) + 4 * scale / dimension,
+                                                    abs(calibratedSlope) * acrossSize / dimension))
                 }
                 let searchStart: Double, searchEnd: Double
-                if evidence == .insufficient {
+                if let gap {
+                    // Start inside this gap, never in the previous exposure. The
+                    // source fit requires a real base plateau at the start of a ray.
+                    let halfGap = (gap.end - gap.start) / 2
+                    let depth = min(slotSize * 0.45, halfGap + radius)
+                    searchStart = lower ? gap.center : gap.center - depth
+                    searchEnd = lower ? gap.center + depth : gap.center
+                } else if evidence == .insufficient {
                     let depth = min(slotSize * 0.45, max(slotSize * 0.24, radius))
                     searchStart = lower ? slotOrigin : slotOrigin + slotSize - depth
                     searchEnd = lower ? slotOrigin + depth : slotOrigin + slotSize
                 } else {
-                    searchStart = max(0, boundary - radius)
-                    searchEnd = min(1, boundary + radius)
+                    searchStart = max(slotOrigin, boundary - radius)
+                    searchEnd = min(slotOrigin + slotSize, boundary + radius)
                 }
                 let across = scannerEdge ? candidate.crop : candidate.slot
                 let rect = vertical
@@ -422,7 +489,9 @@ actor FilmRenderer {
                 if scannerEdge, let background = result.scannerBackground {
                     edgeBase = FilmBaseSample(position: position, color: FilmBaseSample.linear(background), noise: SIMD3(repeating: 0.0001))
                 } else { edgeBase = base }
-                var found = FilmEdgeRefinement.boundary(in: region, edge: edge, base: edgeBase, scannerBackground: scannerEdge)
+                var found = FilmEdgeRefinement.boundary(in: region, edge: edge, base: edgeBase,
+                    scannerBackground: scannerEdge, expected: scannerEdge ? nil : expected, expectedSlope: slopeHint,
+                    maximumBaseOffset: gap == nil ? nil : 2)
                 if sharedScannerEdge, evidence != .insufficient, let boundaryResult = found {
                     // Refine within the shared aperture's preview uncertainty. A black subject
                     // occupying an entire local edge must not pull the crop deep into that frame.
@@ -433,6 +502,40 @@ actor FilmRenderer {
                     } else { allowance = (evidence == .needsRefinement ? 5.0 : 3.0) * scale / dimension }
                     if inward > allowance { found = nil }
                 }
+                let rail = railProfiles[edge]?.railSample(at: position)
+                if sharedScannerEdge, let outer = found, !nearby.isEmpty || rail != nil,
+                   simd_distance(rail?.color ?? base.color, edgeBase.color) > 0.03 {
+                    let depth = slotSize * 0.20
+                    let start = lower ? outer.position : max(slotOrigin, outer.position - depth)
+                    let end = lower ? min(slotOrigin + slotSize, outer.position + depth) : outer.position
+                    let innerRect = vertical
+                        ? FilmRect(x: start, y: across.y, width: end - start, height: across.height)
+                        : FilmRect(x: across.x, y: start, width: across.width, height: end - start)
+                    if end > start {
+                        let band = try readRegion(innerRect, maxWidth: vertical ? 2048 : 129,
+                                                 maxHeight: vertical ? 129 : 2048)
+                        let inner = FilmEdgeRefinement.boundary(in: band, edge: edge, base: rail ?? base,
+                            expected: expected, expectedSlope: slopeHint, maximumBaseOffset: 3,
+                            requireRailMatch: rail != nil)
+                        // The fit must lie beyond the sampled rail and within two
+                        // preview pixels of the independently measured aperture.
+                        if let inner, inner.evidence == .reliable, let rail, let railAperture,
+                           railAperture.edges[edge] == .reliable,
+                           (lower ? inner.position > rail.crossPosition : inner.position < rail.crossPosition),
+                           abs(inner.position - railAperture.crop.position(of: edge)) <= 2 * scale / dimension {
+                            found = inner
+                        } else if inner != nil || rail != nil {
+                            found?.evidence = .needsRefinement
+                            found?.quality = min(outer.quality, 0.4)
+                        }
+                    }
+                }
+                // Both sides of a measured gap must stay close to its actual
+                // span. A blank sky or underexposed shoulder can run much deeper.
+                if let gap, let fit = found {
+                    let inset = lower ? fit.position - gap.end : gap.start - fit.position
+                    if inset > max(2 * scale / dimension, (gap.end - gap.start) * 0.25) { found = nil }
+                }
                 if let found {
                     var refined = candidate.crop
                     switch edge {
@@ -441,8 +544,16 @@ actor FilmRenderer {
                     case .top: refined.height += refined.y - found.position; refined.y = found.position
                     case .bottom: refined.height = found.position - refined.y
                     }
-                    if refined.valid { candidate.crop = refined; candidate.edges[edge] = found.evidence }
-                } else if evidence != .insufficient {
+                    if refined.valid {
+                        candidate.crop = refined
+                        candidate.edges[edge] = gap?.corroborated == false ? .needsRefinement : found.evidence
+                        scores[edge] = found.quality
+                        slopes[edge] = found.slope
+                        continue
+                    }
+                }
+                scores[edge] = evidence == .insufficient ? 0 : 0.4
+                if evidence != .insufficient {
                     candidate.edges[edge] = .needsRefinement
                     // The shared scanner aperture already retains its outer envelope. A dark
                     // local subject should preserve that bound, not add a second preview margin.
@@ -457,6 +568,8 @@ actor FilmRenderer {
                     }
                 }
             }
+            candidate.confidence = candidate.confidenceForEdges(scores, slopes: slopes, adjacent: adjacent,
+                baseSupport: baseSupport, horizontal: horizontal, options: options)
             result.candidates[index] = candidate
             await progress(FilmDetectionProgress(phase: .edges, completed: index + 1, total: result.candidates.count))
         }
@@ -464,6 +577,135 @@ actor FilmRenderer {
         guard identifier == sourceIdentifier else { throw CancellationError() }
         refinedDetection = (options, result)
         return result
+    }
+
+    private func analyzeStrip(_ overview: FilmDetectionResult, extent: CGRect, pitches: [Double],
+                              perforationPitch: Double?, format: FilmFormat?, manualBase: FilmBaseSample? = nil,
+                              preview: (pixels: [UInt8], width: Int, height: Int),
+                              progress: @Sendable (FilmDetectionProgress) async -> Void) async throws -> FilmDetectionResult {
+        let horizontal = extent.width >= extent.height
+        let length = max(extent.width, extent.height), cross = min(extent.width, extent.height)
+        guard length > 3600 else { return overview }
+        let identifier = sourceIdentifier
+        let pixel = 1 / Double(max(preview.width, preview.height))
+        var observations = overview.gaps.map { FilmGapObservation(gap: $0, pixel: pixel) }
+        // A two-exposure scan without rails has only one measured band.
+        // It still constrains the colour of repeated stripes inside a tile.
+        let references = overview.gaps.filter { !$0.inferred && ($0.corroborated || $0.quality >= 0.5) }
+        let tileLength = min(length, max(1800, cross * 3.5)), step = tileLength * 0.75
+        let count = Int(ceil((length - tileLength) / step)) + 1
+        for index in 0..<count {
+            try Task.checkCancellation()
+            guard identifier == sourceIdentifier else { throw CancellationError() }
+            // Use integer source coordinates, including the overlap at the final tile.
+            let start = min(Double(index) * step, length - tileLength).rounded(.down)
+            let span = min(length - start, tileLength.rounded(.up))
+            let rect = horizontal ? FilmRect(x: start / length, width: span / length)
+                : FilmRect(y: start / length, height: span / length)
+            let data = try segmentPixels(rect, horizontal: horizontal)
+            let scale = Double(max(data.width, data.height)) / span
+            let tile = FilmFrameDetection.analyze(pixels: data.pixels, width: data.width, height: data.height,
+                performance: &performance, baseColor: manualBase?.encoded,
+                baseCrossPosition: manualBase?.crossPosition ?? 0.5, preferredPitches: pitches.map { $0 * scale },
+                perforationPitch: perforationPitch.map { $0 * scale }, format: format)
+            // A tile may contain only one stripe of a scene. It must either agree
+            // with the strip base or have independent local support.
+            for gap in tile.gaps where !gap.inferred {
+                var mapped = gap
+                mapped.start = (start + gap.start * span) / length
+                mapped.end = (start + gap.end * span) / length
+                let reference = references.min { abs($0.center - mapped.center) < abs($1.center - mapped.center) }?.color
+                if let reference {
+                    guard simd_distance(reference, gap.color) / sqrt(3) <= max(20, overview.tolerance * 2) else { continue }
+                } else if !gap.corroborated {
+                    guard let margin = overview.marginColor,
+                          simd_distance(margin, gap.color) / sqrt(3) <= overview.tolerance else { continue }
+                }
+                let context = min(1, 4 * min(gap.center, 1 - gap.center))
+                observations.append(FilmGapObservation(gap: mapped, pixel: 1 / (scale * length), context: context))
+            }
+            await progress(FilmDetectionProgress(phase: .segments, completed: index + 1, total: count))
+        }
+        try Task.checkCancellation()
+        guard identifier == sourceIdentifier, observations.count > overview.gaps.count else { return overview }
+        let gaps = FilmFrameDetection.optimizedGaps(FilmGapObservation.merge(observations),
+            pixels: preview.pixels, width: preview.width, height: preview.height,
+            preferredPitches: pitches.map { $0 / (pixel * length) },
+            perforationPitch: perforationPitch.map { $0 / (pixel * length) }, rails: overview.rails, format: format)
+        let assembled = FilmFrameDetection.assemble(gaps: gaps, marginColor: overview.marginColor,
+            tolerance: overview.tolerance, pixels: preview.pixels, width: preview.width, height: preview.height,
+            rails: overview.rails)
+        return assembled.candidates.isEmpty ? overview : assembled
+    }
+
+    /// Sample only the interior of measured bands. An inferred band may be
+    /// underexposed image content and must never teach the detector its own prediction.
+    private func baseSamples(_ result: FilmDetectionResult, extent: CGRect) throws -> [FilmBaseSample] {
+        let horizontal = extent.width >= extent.height
+        let length = max(extent.width, extent.height), cross = min(extent.width, extent.height)
+        var samples: [FilmBaseSample] = []
+        func sample(at position: Double, across: Double, span: Double, breadth: Double,
+                    slope: Double, reference: SIMD3<Double>) throws -> FilmBaseSample? {
+            let center = position + slope * cross / length * (across - 0.5)
+            let start = center - span / 2, side = across - breadth / 2
+            guard start >= 0, start + span <= 1, side >= 0, side + breadth <= 1 else { return nil }
+            let rect = horizontal ? FilmRect(x: start, y: side, width: span, height: breadth)
+                : FilmRect(x: side, y: start, width: breadth, height: span)
+            let region = try readRegion(rect, maxWidth: 48, maxHeight: 48)
+            guard let value = FilmBaseSample.estimate(region.colors, position: position, crossPosition: across),
+                  simd_distance(value.encoded, reference) / sqrt(3) <= max(20, 2 * result.tolerance) else { return nil }
+            return value
+        }
+
+        for gap in result.gaps where gap.corroborated && !gap.inferred && gap.quality >= 0.5 {
+            try Task.checkCancellation()
+            let span = max(1 / length, (gap.end - gap.start) * 0.4)
+            // Tilt can put an axis-aligned patch in the adjacent exposure.
+            let drift = abs(gap.slope) * cross
+            let breadth = min(0.1, drift > 0 ? span * length / drift : 1)
+            for across in [0.23, 0.5, 0.77] {
+                let reference = gap.color + (result.rails?.gradient ?? .zero) * (across - 0.5)
+                if let value = try sample(at: gap.center, across: across, span: span, breadth: breadth,
+                                          slope: gap.slope, reference: reference) {
+                    samples.append(value)
+                }
+            }
+        }
+        // A continuous film rail can anchor single frames and compensate for
+        // shading between gaps. Never sample the black surround as film base.
+        if let rails = result.rails, let margin = result.marginColor,
+           result.scannerBackground.map({ simd_distance($0, margin) > 35 }) ?? true {
+            let count = min(12, result.candidates.count)
+            // Include the first and last exposures, even on irregular strips.
+            for (across, reference) in [(rails.fraction, rails.first), (1 - rails.fraction, rails.last)] {
+                func measure(_ index: Int) throws -> FilmBaseSample? {
+                    try Task.checkCancellation()
+                    let slot = result.candidates[index].slot
+                    let span = horizontal ? slot.width : slot.height
+                    let position = (horizontal ? slot.x : slot.y) + span / 2
+                    return try sample(at: position, across: across, span: min(0.04, 40 / length, span / 2),
+                                      breadth: min(0.02, 32 / cross), slope: 0, reference: reference)
+                }
+                var previousIndex = 0
+                var previous: FilmBaseSample?
+                for i in 0..<count {
+                    let index = i * (result.candidates.count - 1) / max(1, count - 1)
+                    let current = try measure(index)
+                    // With a holder, a rejected anchor leaves its neighbors without
+                    // a bracket. Read just those local patches at source precision.
+                    if result.scannerBackground != nil, index > previousIndex + 1,
+                       previous == nil || current == nil {
+                        for missing in (previousIndex + 1)..<index {
+                            if let local = try measure(missing) { samples.append(local) }
+                        }
+                    }
+                    if let current { samples.append(current) }
+                    previousIndex = index
+                    previous = current
+                }
+            }
+        }
+        return samples
     }
 
     /// ImageIO may decode a compressed strip again for every cropped CGImage. Share one
@@ -533,7 +775,8 @@ actor FilmRenderer {
             }
             return FilmPixelRegion(rect: FilmRect(x: Double(native.minX / source.extent.width),
                 y: 1 - Double(native.maxY / source.extent.height), width: Double(native.width / source.extent.width),
-                height: Double(native.height / source.extent.height)), width: width, height: height, colors: colors)
+                height: Double(native.height / source.extent.height)), width: width, height: height, colors: colors,
+                sourceSize: native.size)
         }
     }
 

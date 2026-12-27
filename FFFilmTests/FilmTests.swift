@@ -135,8 +135,25 @@ struct FilmTests {
         let base = try #require(store.overview)
         #expect(base.height == 1800)
 
+        // Renaming or checking the initial full scan makes it an intentional
+        // export alongside the first hand-drawn detail.
+        let whole = try #require(store.frame)
+        let detail = FilmRect(x: 0.1, y: 0.1, width: 0.7, height: 0.7)
+        store.setFrameChecked(whole.id, checked: true)
+        store.drawFrame(detail)
+        #expect(store.project.frames.first == whole && store.frame?.crop == detail)
+        #expect(store.selection == [whole.id])
+        store.undo()
+        store.setFrameChecked(whole.id, checked: false)
+        store.updateFrame { $0.name = "Whole scan" }
+        store.drawFrame(detail)
+        #expect(store.project.frames.map(\.name) == ["Whole scan", "01"])
+        #expect(store.project.frames.first?.id == whole.id && store.project.frames.first?.crop == whole.crop)
+        store.undo()
+        store.undo()
+
         var restored = store.project
-        restored.frames[0].crop = FilmRect(x: 0.1, y: 0.1, width: 0.7, height: 0.7)
+        restored.frames[0].crop = detail
         restored.frames[0].rotation = 90
         store.loadSource(input, restoring: restored)
         for _ in 0..<500 where store.busy { try await Task.sleep(for: .milliseconds(10)) }
@@ -258,6 +275,7 @@ struct FilmTests {
         try #require(!workspace.busy && workspace.items.allSatisfy(\.initialized))
         let first = workspace.items[0], second = workspace.items[1]
         let source = await first.store.renderer.sourceIdentifier
+        let initialDetection = try await first.store.renderer.detectFrameCandidates()
         first.store.zoom = 3
         let original = first.store.project
 
@@ -285,7 +303,23 @@ struct FilmTests {
         try #require(!workspace.busy && !first.store.sourceSuspended && first.store.error == nil)
         #expect(first.store.project == project && first.store.undoStack == history && first.store.zoom == 3)
         #expect(second.store.sourceSuspended)
+        let resumedDetection = try await first.store.renderer.detectFrameCandidates()
+        #expect(resumedDetection == initialDetection)
+        let stages = await first.store.renderer.performance.measurements.map(\.stage)
+        #expect(stages.contains(.preview) && !stages.contains(.coarseDetection))
         _ = try await first.store.renderer.thumbnail(frame: first.store.project.frames[0])
+
+        // A subsequent warm round trip reuses the already displayed editor,
+        // including its scroll and selection state.
+        let image = try #require(first.store.image)
+        let selected = first.store.selected
+        workspace.select(second)
+        for _ in 0..<500 where workspace.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(workspace.activeID == second.id && first.store.sourceSuspended)
+        workspace.select(first)
+        for _ in 0..<500 where workspace.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!first.store.sourceSuspended && first.store.image === image)
+        #expect(first.store.selected == selected && first.store.zoom == 3)
     }
 
     @Test func rotatedJPEGFlattensTransparentCornersAndThumbnailRotates() async throws {
@@ -444,13 +478,16 @@ struct FilmTests {
         let store = FilmStore()
         _ = try await store.renderer.load(url, inputSpace: "sRGB")
         try #require(try await store.renderer.detectFrames().count == 3)
-        func detect() async throws {
-            store.detect()
+        func finishDetection() async throws {
             for _ in 0..<500 {
                 if !store.busy { return }
                 try await Task.sleep(for: .milliseconds(10))
             }
             try #require(!store.busy)
+        }
+        func detect() async throws {
+            store.detect()
+            try await finishDetection()
         }
         for count in [997, 998, 1000] {
             store.project.frames = (1...count).map {
@@ -493,7 +530,90 @@ struct FilmTests {
         store.redo()
         try await detect()
         #expect(store.project == detected)
+        let middle = detected.frames[1]
+        store.select(middle.id)
+        store.updateFrame { $0.name = "Anchor"; $0.rotation = 1.25 }
+        let reference = try #require(store.frame)
+        store.calibrateCurrentFrame()
+        try await finishDetection()
+        #expect(store.detectionOptions.calibrationSlot == middle.detection?.slot)
+        #expect(store.detectionOptions.calibrationAngle == 1.25)
+        #expect(store.frame == reference)
+        store.clearCalibration()
+        try await finishDetection()
+        #expect(store.detectionOptions.calibration == nil && store.detectionOptions.calibrationSlot == nil)
+
+        // Draw one frame first, then recover both neighbors without taking ownership
+        // of the hand crop or appending a duplicate of its physical slot.
+        store.change { $0.frames.removeAll() }
+        store.drawFrame(middle.crop)
+        store.updateFrame { $0.name = "Hand crop" }
+        let hand = try #require(store.frame)
+        store.selection = [hand.id]
+        let before = store.project
+        try await detect()
+        try #require(store.project.frames.count == 3)
+        #expect(store.project.frames[1] == hand && store.selection == [hand.id])
+        let recovered = store.project
+        store.undo()
+        #expect(store.project == before)
+        store.redo()
+        #expect(store.project == recovered)
+        store.moveFrame(-1)
+        let reordered = store.project
+        try await detect()
+        #expect(store.project == reordered)
+        store.change { $0.filmFormat = .film135 }
+        store.calibrateCurrentFrame()
+        try await finishDetection()
+        #expect(store.detectionOptions.format == .film135)
+        #expect(store.detectionOptions.calibration == hand.crop && store.detectionOptions.calibrationSlot == nil)
+        #expect(store.frame == hand)
         await store.renderer.close()
+    }
+
+    @Test @MainActor func reviewNavigatesUncertainEdgesAndFramesWithoutEditing() {
+        let store = FilmStore()
+        let first = FilmRect(x: 0.125, y: 0.25, width: 0.25, height: 0.5)
+        let second = FilmRect(x: 0.625, y: 0.25, width: 0.25, height: 0.5)
+        let inferred = FilmFrameCandidate(slot: first, crop: first, base: .zero,
+            edges: [.left: .inferred, .right: .needsRefinement, .top: .reliable, .bottom: .reliable])
+        let weakBase = FilmFrameCandidate(slot: second, crop: second, base: .zero,
+            edges: [.left: .reliable, .right: .reliable, .top: .reliable, .bottom: .reliable],
+            confidence: FilmDetectionConfidence(base: 0.2, separation: 1, geometry: 1,
+                edges: [.left: 1, .right: 1, .top: 1, .bottom: 1]))
+        let a = FilmFrame(name: "A", crop: first, detection: inferred)
+        let b = FilmFrame(name: "B", crop: second, detection: weakBase)
+        store.project.frames = [a, b]
+        store.selected = a.id
+        store.selection = [b.id]
+        store.zoom = 3
+        store.showStrip = false
+        let project = store.project
+        #expect(store.reviewTargets.count == 3)
+        store.nextReviewTarget()
+        #expect(store.showStrip && store.zoom == 3 && store.reviewTarget?.edge == .left)
+        #expect(store.canvasCenter == CGPoint(x: 0.125, y: 0.5))
+        store.nextReviewTarget()
+        #expect(store.reviewTarget?.edge == .right && store.canvasCenter.x == 0.375)
+        store.nextReviewTarget()
+        #expect(store.selected == b.id && store.canvasCenter == CGPoint(x: 0.75, y: 0.5))
+        store.nextReviewTarget()
+        #expect(store.selected == a.id && store.reviewTarget?.edge == .left)
+        #expect(store.project == project && store.undoStack.isEmpty && store.selection == [b.id])
+        store.updateFrame { $0.crop = $0.crop.resizing(.left, by: 0.02) }
+        #expect(store.reviewTargets.count == 2)
+        store.nextReviewTarget()
+        #expect(store.reviewTarget == FilmStore.ReviewTarget(frameID: a.id, edge: .right))
+        #expect(store.selection == [b.id])
+        store.undo()
+        #expect(store.reviewTargets.count == 3)
+        store.updateFrame { $0.rotation = 90 }
+        #expect(store.reviewTargets.count == 1)
+        store.nextReviewTarget()
+        #expect(store.selected == b.id)
+        store.undo()
+        #expect(store.reviewTargets.count == 3)
     }
 
     @Test @MainActor func frameGeometrySupportsGroupedUndoAndBatchRemoval() {

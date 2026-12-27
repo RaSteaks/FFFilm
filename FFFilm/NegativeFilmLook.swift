@@ -1,73 +1,157 @@
 #if os(iOS)
 import CoreImage
 
-/// Preview-only transforms on an original or converted positive. Stock LUTs are baked
-/// from characteristic curves; the three generic looks use hand-authored tone curves.
-nonisolated enum CameraFilmLook: String, CaseIterable, Sendable {
-    case neutral = "negative.look.neutral"
-    case softNegative = "negative.look.softNegative"
-    case vividSlide = "negative.look.vividSlide"
-    case classicMono = "negative.look.classicMono"
+/// Workbench choices keep the existing preference keys. A selected stock
+/// always resolves to the camera's catalogue and its shared Log 2 renderer.
+nonisolated enum CameraFilmLook: Hashable, CaseIterable, Sendable {
+    case neutral
+    case softNegative, vividSlide, classicMono
+    case film(FilmStock)
 
-    case portra400 = "negative.look.portra400"
-    case ektar100 = "negative.look.ektar100"
-    case ektachromeE100 = "negative.look.ektachromeE100"
-    case triX400 = "negative.look.triX400"
+    static let allCases: [Self] = [.neutral, .softNegative, .vividSlide, .classicMono] + FilmStock.allCases.map(Self.film)
+
+    // Preserve the three familiar shortcuts without maintaining independent
+    // rendering algorithms or sharing their old strength preferences.
+    var stock: FilmStock? {
+        switch self {
+        case .neutral: nil
+        case .softNegative: .portra400
+        case .vividSlide: .e100
+        case .classicMono: .triX400
+        case .film(let value): value
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .neutral: "negative.look.neutral"
+        case .softNegative: "negative.look.softNegative"
+        case .vividSlide: "negative.look.vividSlide"
+        case .classicMono: "negative.look.classicMono"
+        case .film(.e100): "negative.look.ektachromeE100"
+        case .film(let value): "negative.look." + value.rawValue
+        }
+    }
+
+    @MainActor var displayName: String {
+        if case .film(let value) = self { return value.name }
+        return AppText.key(rawValue)
+    }
 
     var kodakDataSheet: URL? {
-        switch self {
+        switch stock {
         case .portra400: URL(string: "https://kodakprofessional.com/sites/default/files/2025-07/e4050.pdf")
         case .ektar100: URL(string: "https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4046_ektar_100.pdf")
-        case .ektachromeE100: URL(string: "https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4000_ektachrome_100.pdf")
+        case .e100: URL(string: "https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/e4000_ektachrome_100.pdf")
         case .triX400: URL(string: "https://www.kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/f4017_TriX.pdf")
-        case .neutral, .softNegative, .vividSlide, .classicMono: nil
+        default: nil
         }
     }
+}
 
-    func applying(to image: CIImage, strength: Double = 1) -> CIImage {
-        guard strength > 0 else { return image }
-        let styled: CIImage
-        switch self {
-        case .portra400: styled = lookup(image, table: KodakFilmLookTables.portra400)
-        case .ektar100: styled = lookup(image, table: KodakFilmLookTables.ektar100)
-        case .ektachromeE100: styled = lookup(image, table: KodakFilmLookTables.ektachromeE100)
-        case .triX400:
-            // The 400TX chart specifies visual density. Approximate panchromatic exposure
-            // with linear Rec. 709 luminance before mapping through its single density curve.
-            let luma = CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0)
-            let gray = image.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": luma, "inputGVector": luma, "inputBVector": luma
-            ])
-            styled = lookup(gray, table: KodakFilmLookTables.triX400)
-        case .softNegative:
-            styled = toneCurve(image, points: (0.055, 0.28, 0.52, 0.74, 0.955), saturation: 0.88)
-        case .vividSlide:
-            styled = toneCurve(image, points: (0.008, 0.17, 0.50, 0.84, 0.99), saturation: 1.16)
-        case .classicMono:
-            styled = toneCurve(image, points: (0.025, 0.20, 0.54, 0.82, 0.975), saturation: 0)
-        case .neutral: return image
+nonisolated extension FilmPhotoRenderer {
+    /// Calibration, inversion and the standard export remain in linear sRGB.
+    /// Only an already positive image crosses this colour-space boundary.
+    func applyLook(_ look: CameraFilmLook, to image: CIImage, strength: Double,
+                   frameSize: CGSize, quality: FinderQuality = .normal, sceneReferred: Bool = false,
+                   sourceAspect: CGFloat? = nil) throws -> CIImage {
+        guard let stock = look.stock, strength > 0 else {
+            return sceneReferred ? CameraColor.sdrImage(image) : image
         }
+        let styled = try printImage(image, stock: stock, frameSize: frameSize, quality: quality,
+                                    sceneReferred: sceneReferred, sourceAspect: sourceAspect ?? frameSize.width / frameSize.height)
         guard strength < 1 else { return styled }
-        // Blend the rendered results in the linear working space, preserving the baseline at 0%.
+        let standard = sceneReferred ? CameraColor.sdrImage(image) : image
+        return Self.blend(standard, with: styled, strength: strength)
+    }
+
+    fileprivate func printImage(_ image: CIImage, stock: FilmStock, frameSize: CGSize,
+                                quality: FinderQuality, sceneReferred: Bool, sourceAspect: CGFloat) throws -> CIImage {
+        // Develop the unassociated subject colour. A white matte here would
+        // expose half-transparent edges twice and create artificial lamps.
+        let opaque = image.isOpaque ? image : image.unpremultiplyingAlpha().settingAlphaOne(in: image.extent)
+        guard let input = opaque.matchedFromWorkingSpace(to: CameraColor.working) else {
+            throw NegativeFailure(key: "negative.error.render")
+        }
+        // A scan has no reliable illuminant reading. Keep the tungsten
+        // reference neutral, and keep grain anchored while comparing strengths.
+        let recipe = PhotoRecipe(stock: stock, aspect: .standard, portrait: false, mirror: false,
+                                 savePlain: false, saveOriginal: false, seed: 0x464646,
+                                 signal: .photo, whiteBalanceKelvin: 3200)
+        // A tagged Log/HLG original was already decoded at import. Its real
+        // highlights must not receive the synthetic clipped-lamp boost.
+        let light = CameraColor.appleLight(input, signal: .photo)
+        let scan = try develop(appleLight: light, recipe: recipe, quality: quality, frameSize: frameSize,
+                               clippedHighlights: !sceneReferred, contextSpace: NegativePixels.linear,
+                               sourceAspect: sourceAspect)
+        guard var styled = scan.matchedToWorkingSpace(from: CameraColor.working) else {
+            throw NegativeFailure(key: "negative.error.render")
+        }
+        if !image.isOpaque {
+            styled = styled.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: image])
+        }
+        return styled.cropped(to: image.extent)
+    }
+
+    fileprivate static func blend(_ image: CIImage, with styled: CIImage, strength: Double) -> CIImage {
+        if strength >= 1 { return styled }
         return image.applyingFilter("CIDissolveTransition", parameters: [
             kCIInputTargetImageKey: styled, kCIInputTimeKey: strength
-        ])
+        ]).cropped(to: image.extent)
+    }
+}
+
+/// One immutable file tier per canvas. Only its serial Metal worker touches
+/// the cached endpoint. Replacing the tier or showing the original releases it.
+nonisolated final class FileFilmPreview {
+    let source: CIImage
+    let sceneReferred: Bool
+    // Preserve the oriented original's ratio even when the file preview
+    // and its drawable have each been rounded to a different pixel grid.
+    let sourceAspect: CGFloat
+    // At most one pair per canvas. NSCache can evict the textures under
+    // memory pressure without touching the immutable original file tier.
+    private let endpoints = NSCache<NSString, CIImage>()
+
+    init(image: CGImage, sceneReferred: Bool, sourceAspect: CGFloat? = nil) {
+        source = CIImage(cgImage: image)
+        self.sceneReferred = sceneReferred
+        self.sourceAspect = sourceAspect ?? CGFloat(image.width) / CGFloat(image.height)
     }
 
-    private func lookup(_ image: CIImage, table: Data) -> CIImage {
-        image.applyingFilter("CIColorCurves", parameters: [
-            "inputCurvesData": table, "inputCurvesDomain": CIVector(x: 0, y: 1),
-            "inputColorSpace": NegativePixels.display
-        ])
+    /// Hold two RGBAh endpoints rather than one RGBAf intermediate. A
+    /// strength change then samples only GPU textures, with no full-tier
+    /// CGImage upload. The pair has the same 48 MiB nominal pixel budget.
+    func image(_ display: CIImage, look: CameraFilmLook, strength: Double, size: CGSize,
+               film: FilmPhotoRenderer, prepare: ((CIImage) throws -> CIImage?)?) throws -> CIImage {
+        guard let stock = look.stock, strength > 0 else {
+            invalidate()
+            return sceneReferred ? CameraColor.sdrImage(display) : display
+        }
+        let key = stock.rawValue as NSString
+        let previous = endpoints.object(forKey: "standard")
+        let standard = previous?.extent.size == size ? previous : nil
+        if let standard, let styled = endpoints.object(forKey: key) {
+            return FilmPhotoRenderer.blend(standard, with: styled, strength: strength)
+        }
+        endpoints.removeAllObjects()
+        let unstyled = standard ?? (sceneReferred ? CameraColor.sdrImage(display) : display)
+        let styled = try film.printImage(display, stock: stock, frameSize: size, quality: .normal,
+                                         sceneReferred: sceneReferred, sourceAspect: sourceAspect)
+        // The standard image survives a stock change. Develop from the
+        // original display graph to avoid rounding its highlights twice.
+        guard size.width * size.height <= 3 * 1024 * 1024, let prepare,
+              let standard = try standard ?? prepare(unstyled), let printed = try prepare(styled) else {
+            // An allocation failure or large zoom should still show the print.
+            return FilmPhotoRenderer.blend(unstyled, with: styled, strength: strength)
+        }
+        endpoints.setObject(standard, forKey: "standard")
+        endpoints.setObject(printed, forKey: key)
+        return FilmPhotoRenderer.blend(standard, with: printed, strength: strength)
     }
 
-    private func toneCurve(_ image: CIImage, points: (black: CGFloat, shadow: CGFloat, middle: CGFloat, highlight: CGFloat, white: CGFloat), saturation: CGFloat) -> CIImage {
-        return image.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
-            .applyingFilter("CIToneCurve", parameters: [
-                "inputPoint0": CIVector(x: 0, y: points.black), "inputPoint1": CIVector(x: 0.25, y: points.shadow),
-                "inputPoint2": CIVector(x: 0.5, y: points.middle), "inputPoint3": CIVector(x: 0.75, y: points.highlight),
-                "inputPoint4": CIVector(x: 1, y: points.white)
-            ])
-    }
+    /// The producer and consumer are ordered by a single Metal command
+    /// buffer. If it never completes successfully, neither endpoint is valid.
+    func invalidate() { endpoints.removeAllObjects() }
 }
 #endif

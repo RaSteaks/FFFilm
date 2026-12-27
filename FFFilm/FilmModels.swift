@@ -11,6 +11,15 @@ nonisolated struct FilmRect: Codable, Equatable, Sendable {
         [x, y, width, height].allSatisfy(\.isFinite) && x >= 0 && y >= 0 && width > 0.001 && height > 0.001 && x + width <= 1.000001 && y + height <= 1.000001
     }
 
+    func position(of edge: FilmCropEdge) -> Double {
+        switch edge {
+        case .left: x
+        case .right: x + width
+        case .top: y
+        case .bottom: y + height
+        }
+    }
+
     /// Resize one edge while keeping the opposite edge fixed inside the source.
     func resizing(_ edge: FilmCropEdge, by delta: CGFloat) -> FilmRect {
         var result = self
@@ -74,6 +83,8 @@ nonisolated struct FilmLayout: Equatable, Sendable {
     var crossOrigin = 0.0
     var crossSize = 1.0
     var frameLength: Double?
+    /// One measured perforation interval as a fraction of the oriented strip.
+    var perforationPitch: Double?
 
     /// Append at the previous boundary without overlap, gaps or truncated final frames.
     func nextCrop(after previous: FilmRect?, width: Int, height: Int, override: FilmFormat?) -> FilmRect? {

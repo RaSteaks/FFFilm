@@ -1,13 +1,20 @@
 import Foundation
 import Observation
 
-private enum ResetUndoSnapshot {
-    // Each reset owns only the state it changes, including the persisted value it replaces.
-    case rate(settings: CaptureSettings, defaultCameraMemory: CameraSettingsMemory?)
-    case shutter(settings: ShutterSettings, rememberedSettings: ShutterSettings)
+/// Raw text such as "37." cannot be reconstructed from a numeric setting.
+/// Keep it per window and rig, outside the persisted shutter workspace.
+struct ShutterEditorDraft {
+    var text: [ShutterInputField: String] = [:]
+    var validatedFields: Set<ShutterInputField> = []
 }
 
-@Observable
+private enum ResetUndoSnapshot {
+    // Each reset owns only the state it changes, including the persisted value it replaces.
+    case rate(settings: CaptureSettings, defaultCameraMemory: CameraSettingsMemory?, requestedFps: Double?, durationDraft: String?)
+    case shutter(settings: ShutterSettings, rememberedSettings: ShutterSettings, editor: ShutterEditorDraft)
+}
+
+@MainActor @Observable
 final class CalculatorStore {
     @ObservationIgnored private let engine: CalculatorEngine
     @ObservationIgnored private let defaults: UserDefaults
@@ -18,29 +25,116 @@ final class CalculatorStore {
     @ObservationIgnored private var rememberedShutterSettings: ShutterSettings
     // Invalid numeric drafts may live in a window, but never enter persisted rig snapshots.
     @ObservationIgnored private var shutterRigDrafts: [ShutterRigID: ShutterSettings] = [:]
-    // Uncommitted Mac input must gate every handoff action, including toolbar shortcuts.
-    var durationDraftPending = false
+    // A Mac tab transition recreates its view. The owning window survives it.
+    private var shutterEditors: [ShutterRigID: ShutterEditorDraft] = [:]
+    var shutterEditor: ShutterEditorDraft {
+        get { shutterEditors[shutterWorkspace.selectedRig] ?? ShutterEditorDraft() }
+        set { shutterEditors[shutterWorkspace.selectedRig] = newValue }
+    }
+
+    func finishShutterField(_ field: ShutterInputField, rig: ShutterRigID) {
+        // Focus can leave the previous rig after the new rig is already selected.
+        shutterEditors[rig, default: ShutterEditorDraft()].validatedFields.insert(field)
+        if rig == shutterWorkspace.selectedRig { rememberShutterResult() }
+    }
+
+    // A Mac workbench can disappear while editing. Keep the text and its validity
+    // together in the window, including when a reset reapplies the same hour value.
+    private(set) var durationDraft: String?
+    var parsedDurationDraft: Double? {
+        guard let durationDraft else { return nil }
+        return Self.recordingHours(from: durationDraft)
+    }
+
+    /// The capture field and the daily summary accept the same recording time.
+    static func recordingHours(from draft: String) -> Double? {
+        let normalized = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":")
+        guard normalized.contains(":") else {
+            guard let hours = Self.decimalValue(normalized), CaptureSettings.shootHoursRange.contains(hours) else { return nil }
+            return hours
+        }
+        // Require all three fields: a bare 01:30 is ambiguous on a recording plan.
+        let parts = normalized.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, (1...2).contains(parts[0].count), parts[1].count == 2,
+              parts[0].allSatisfy(\.isNumber), parts[1].allSatisfy(\.isNumber),
+              let hours = Int(parts[0]), let minutes = Int(parts[1]), minutes < 60 else { return nil }
+        let secondsText = String(parts[2])
+        // Decimal hours can produce fractional seconds. Accept the same millisecond
+        // precision shown in copied plans without rounding a draft over 24 hours.
+        guard secondsText.prefix(while: \.isNumber).count == 2, secondsText.count <= 6,
+              let seconds = Self.decimalValue(secondsText), seconds < 60 else { return nil }
+        let value = (Double(hours * 3_600 + minutes * 60) + seconds) / 3_600
+        return CaptureSettings.shootHoursRange.contains(value) ? value : nil
+    }
+    var durationDraftPending: Bool {
+        guard durationDraft != nil else { return false }
+        guard let value = parsedDurationDraft else { return true }
+        return abs(value - settings.shootHours) > 1e-12
+    }
     var recordingRig = ""
     var backupCopies = 2
     var reservePercent = 10
-    var proxyGb = 0.0
-    var destinationFreeGb: Double?
-    var bytesPerDestinationGb: Double { (calculation.dayTotalGb + max(proxyGb, 0)) / (1 - Double(reservePercent) / 100) }
+    // Keep the exact draft across disclosure and task changes. A numeric TextField
+    // can otherwise leave the last valid capacity active after a malformed paste.
+    var proxyDraft = ""
+    var destinationFreeDraft = ""
+    var destinationFreeGb: Double? { Self.decimalValue(destinationFreeDraft) }
+
+    private static func decimalValue(_ draft: String) -> Double? {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
+        guard !text.hasSuffix("."), text.allSatisfy({ "0123456789.".contains($0) }),
+              let value = Double(text), value.isFinite else { return nil }
+        return value
+    }
+
+    private var backupPlan: RecordingBackupPlan? {
+        // A single-card allocation ignores both hidden capacity fields. In a
+        // duration plan, blank means no proxies and an unknown disk capacity.
+        var proxy = 0.0
+        if recordingTask == .capacity {
+            guard destinationFreeDraft.isEmpty || destinationFreeGb != nil else { return nil }
+            if !proxyDraft.isEmpty {
+                guard let value = Self.decimalValue(proxyDraft) else { return nil }
+                proxy = value
+            }
+        }
+        let plan = RecordingBackupPlan(copies: backupCopies, reservePercent: reservePercent, proxyGb: proxy)
+        guard (plan.destinationGb(for: plannedBackupSourceGb) * Double(backupCopies)).isFinite else { return nil }
+        return plan
+    }
+    private var plannedBackupSourceGb: Double {
+        recordingTask == .runtime ? calculation.media.capacityGb : calculation.dayTotalGb
+    }
+    var destinationRequiredGb: Double? { backupPlan?.destinationGb(for: plannedBackupSourceGb) }
+
+    /// Compare in decimal GB before formatting. Rounded TB labels can look
+    /// identical even when a full gigabyte is missing from the destination.
+    func destinationWarning(requiredGb: Double, unit: StorageUnit) -> String? {
+        guard let free = destinationFreeGb, requiredGb - free > 2 * requiredGb.ulp else { return nil }
+        let missing = DisplayFormat.compactStorage(requiredGb - free, unit: unit)
+        return AppText.resolve("plan.insufficient", defaultValue: "Destination short by \(missing)")
+    }
+
     var addLabel: String {
         let result = calculation
         let value = recordingTask == .capacity ? DisplayFormat.plannedDuration(settings.shootHours) : result.media.label
         return "\(AppText.key("summary.add")) · \(value)"
     }
     func backupSummary(unit: StorageUnit) -> String {
-        return "\(AppText.key("plan.destination")) \(DisplayFormat.compactStorage(bytesPerDestinationGb, unit: unit)) × \(backupCopies) · \(AppText.key("plan.reserve")) \(reservePercent)%"
+        guard let backupPlan else { return AppText.key("plan.invalidSpace") }
+        let required = backupPlan.destinationGb(for: plannedBackupSourceGb)
+        var line = "\(AppText.key("plan.destination")) \(DisplayFormat.compactStorage(required, unit: unit)) × \(backupPlan.copies) · \(AppText.key("plan.reserve")) \(backupPlan.reservePercent)%"
+        if backupPlan.proxyGb > 0 { line += "\n" + AppText.proxySummary(backupPlan.proxyGb) }
+        if let warning = destinationWarning(requiredGb: required, unit: unit) { line += "\n" + warning }
+        return line
     }
-    var needsCadenceReview = false
-    var validBackupPlan: Bool {
-        proxyGb.isFinite && proxyGb >= 0 && (destinationFreeGb.map { $0.isFinite && $0 >= 0 } ?? true)
-            && bytesPerDestinationGb.isFinite
-    }
+    private(set) var requestedCaptureFps: Double?
+    var needsCadenceReview: Bool { requestedCaptureFps != nil }
     var canShareRecording: Bool {
-        summary.activeDay.archivedUnit == nil && calculation.hasEstimate && !needsCadenceReview && (recordingTask == .runtime || (!durationDraftPending && validBackupPlan))
+        summary.activeDay.archivedUnit == nil && calculation.hasEstimate && !needsCadenceReview
+            && (recordingTask == .runtime || !durationDraftPending) && backupPlan != nil
     }
     let shutterWorkspace: ShutterWorkspace
     /// Persisted and shared by every window; each window refreshes it before changing it.
@@ -65,6 +159,8 @@ final class CalculatorStore {
     private(set) var summaryAdditions = 0
 
     private static let quickStartKey = "fffilm.quick-start-camera-ids"
+    private static let favoritesChanged = Notification.Name("FFFilmFavoritesDidChange")
+    @ObservationIgnored private var favoritesObserver: NSObjectProtocol?
     static let cameraMemoryKey = "fffilm.camera-settings-memory"
     private static let defaultQuickStarts = ["alexa35", "alexa265", "venice2", "burano"]
 
@@ -92,7 +188,17 @@ final class CalculatorStore {
         } else {
             self.settings = defaultSettings
         }
+        // Native list moves use offsets into the displayed order. Update every
+        // window synchronously before another window can edit that order.
+        favoritesObserver = NotificationCenter.default.addObserver(forName: Self.favoritesChanged,
+                                                                    object: defaults, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.quickStartCameraIds = Self.favoriteCameraIDs(defaults: self.defaults, catalog: self.catalog)
+            }
+        }
     }
+    isolated deinit { if let favoritesObserver { NotificationCenter.default.removeObserver(favoritesObserver) } }
 
     @ObservationIgnored private var calculationCache: (CaptureSettings, Calculation)?
     var calculation: Calculation {
@@ -134,11 +240,12 @@ final class CalculatorStore {
         }
         return false
     }
-    var sortedCameras: [CameraProfile] {
-        catalog.cameras.sorted {
-            ($0.manufacturer.rawValue, $0.name) < ($1.manufacturer.rawValue, $1.name)
-        }
+    // The catalog is immutable. A new picker or a change of tab needn't sort
+    // all cameras again for each manufacturer section.
+    @ObservationIgnored private(set) lazy var sortedCameras = catalog.cameras.sorted {
+        ($0.manufacturer.rawValue, $0.name) < ($1.manufacturer.rawValue, $1.name)
     }
+    @ObservationIgnored private(set) lazy var camerasByManufacturer = Dictionary(grouping: sortedCameras, by: \.manufacturer)
 
     var quickStartCameras: [CameraProfile] {
         quickStartCameraIds.compactMap { id in catalog.cameras.first(where: { $0.id == id }) }
@@ -197,7 +304,7 @@ final class CalculatorStore {
     }
 
     func applyConfiguration(_ value: CaptureSettings) {
-        durationDraftPending = false; needsCadenceReview = false
+        durationDraft = nil
         commitFormatSettings(value)
     }
 
@@ -252,6 +359,7 @@ final class CalculatorStore {
         shutterWorkspace.update(settings: record.settings, cameraLabel: record.cameraLabel)
         persistShutterSettings()
         // Explicit restoration replaces the destination editor's drafts, not other rigs' drafts.
+        shutterEditor = ShutterEditorDraft()
         shutterInputRevision += 1
         shutterWorkspace.remember(record)
     }
@@ -277,10 +385,16 @@ final class CalculatorStore {
     }
 
     func selectCamera(_ id: String) {
+        // Tapping the current favorite is not acceptance of a pending FPS
+        // adjustment, even if another window has since saved that camera.
+        guard id != settings.cameraId || !needsCadenceReview else { return }
         // A different window may have edited this camera since this store opened.
-        // Every format edit is already persisted, so switching need not save the outgoing state.
+        // A remembered format takes precedence. A new camera inherits the
+        // requested cadence, not the outgoing format's temporary fallback.
         cameraMemories = Self.loadCameraMemories(defaults: defaults, catalog: catalog)
-        commitFormatSettings(Self.proposedSettings(cameraID: id, base: settings, memories: cameraMemories, engine: engine))
+        updateFormatSettings { next in
+            next = Self.proposedSettings(cameraID: id, base: next, memories: cameraMemories, engine: engine)
+        }
     }
 
     /// The format a camera switch proposes: that camera's remembered choices, or its first mode.
@@ -309,11 +423,11 @@ final class CalculatorStore {
     }
 
     func selectMode(_ id: String) {
-        var next = settings
-        next.modeId = id
-        let selectedMode = engine.mode(for: next)
-        next.resolutionId = engine.preferredResolution(camera: engine.camera(id: next.cameraId), mode: selectedMode).id
-        commitFormatSettings(next)
+        updateFormatSettings { next in
+            next.modeId = id
+            let selectedMode = engine.mode(for: next)
+            next.resolutionId = engine.preferredResolution(camera: engine.camera(id: next.cameraId), mode: selectedMode).id
+        }
     }
 
     func selectResolution(_ id: String) {
@@ -327,16 +441,21 @@ final class CalculatorStore {
     /// Dials pass `persisting: false` for each detent and call `persistFormatSettings()` when they
     /// settle, so a fling recalculates live without re-encoding camera memory at every stop.
     func selectProjectFps(_ fps: Double, persisting: Bool = true) {
-        if currentCamera.isStandaloneProRes { needsCadenceReview = false }
         updateFormatSettings(persisting: persisting) { $0.projectFps = fps }
     }
 
     func selectSensorFps(_ fps: Double, persisting: Bool = true) {
-        needsCadenceReview = false
         updateFormatSettings(persisting: persisting) { $0.sensorFps = fps }
     }
 
     func persistFormatSettings() {
+        rememberCurrentCamera()
+    }
+
+    func confirmCadence() {
+        guard needsCadenceReview else { return }
+        requestedCaptureFps = nil
+        feedbackMessage = nil
         rememberCurrentCamera()
     }
 
@@ -345,10 +464,24 @@ final class CalculatorStore {
         updateFormatSettings { $0.mediaId = id }
     }
 
-    func setShootHours(_ hours: Double) {
-        guard hours.isFinite, CaptureSettings.shootHoursRange.contains(hours) else { return }
+    func editDuration(_ text: String) {
         clearTransientState()
-        settings.shootHours = hours
+        durationDraft = text
+    }
+
+    func commitDurationDraft() {
+        guard let value = parsedDurationDraft else { return }
+        setShootHours(value, preservingFormat: true)
+    }
+
+    func setShootHours(_ hours: Double, preservingFormat: Bool = false) {
+        guard hours.isFinite, CaptureSettings.shootHoursRange.contains(hours) else { return }
+        // Keep clock input readable after Return and quarter-hour steps. A
+        // rounded decimal hour can put a 28-minute take on the wrong card.
+        let usesClock = preservingFormat && durationDraft?.contains(where: { $0 == ":" || $0 == "：" }) == true
+        durationDraft = usesClock ? DisplayFormat.plannedDuration(hours) : nil
+        settings.shootHours = usesClock ? (hours * 3_600_000).rounded() / 3_600_000 : hours
+        clearTransientState()
     }
 
     func setSensorOverdrive(_ enabled: Bool) {
@@ -396,14 +529,17 @@ final class CalculatorStore {
         feedbackMessage = AppText.reset
 
         if activeView == .rate {
-            durationDraftPending = false; needsCadenceReview = false
             let resetSettings = engine.normalized(.default)
             cameraMemories = Self.loadCameraMemories(defaults: defaults, catalog: catalog)
-            resetUndoSnapshot = .rate(settings: settings, defaultCameraMemory: cameraMemories[resetSettings.cameraId])
+            resetUndoSnapshot = .rate(settings: settings, defaultCameraMemory: cameraMemories[resetSettings.cameraId],
+                                      requestedFps: requestedCaptureFps, durationDraft: durationDraft)
+            durationDraft = nil; requestedCaptureFps = nil
             settings = resetSettings
             rememberCurrentCamera()
         } else {
-            resetUndoSnapshot = .shutter(settings: shutterSettings, rememberedSettings: rememberedShutterSettings)
+            resetUndoSnapshot = .shutter(settings: shutterSettings, rememberedSettings: rememberedShutterSettings,
+                                          editor: shutterEditor)
+            shutterEditor = ShutterEditorDraft()
             shutterSettings = .default
             persistShutterSettings()
             shutterInputRevision += 1
@@ -413,13 +549,16 @@ final class CalculatorStore {
     func undoReset() {
         guard let snapshot = resetUndoSnapshot else { return }
         switch snapshot {
-        case .shutter(let previous, let remembered):
+        case .shutter(let previous, let remembered, let editor):
             shutterSettings = previous
+            shutterEditor = editor
             // Undoing a reset during an invalid draft also restores its last usable launch value.
             rememberedShutterSettings = remembered
             persistShutterSettings()
-        case .rate(let previous, let defaultCameraMemory):
+        case .rate(let previous, let defaultCameraMemory, let requestedFps, let previousDraft):
             settings = previous
+            requestedCaptureFps = requestedFps
+            durationDraft = previousDraft
             // Undo only the default camera record reset changed; keep other
             // windows' later edits to unrelated cameras.
             cameraMemories = Self.loadCameraMemories(defaults: defaults, catalog: catalog)
@@ -433,22 +572,30 @@ final class CalculatorStore {
 
     /// One-shot import deliberately leaves RATE, angles and lighting unchanged.
     @discardableResult
-    func importShutterFrameRates(includeProject: Bool = false) -> (sensor: Double, project: Double) {
+    func importShutterFrameRates(includeProject: Bool = false) -> (sensor: Double, project: Double?) {
         clearTransientState()
         shutterSettings.sensorFps = ShutterFramePreset.recordingCadence(calculation.captureFps)
         if includeProject { shutterSettings.projectFps = ShutterFramePreset.recordingCadence(settings.projectFps) }
-        configureShutterRig(cameraLabel: currentCamera.name)
+        // A camera-only import keeps an unfinished project-rate draft intact.
+        let fields: [ShutterInputField] = includeProject ? [.sensorFps, .projectFps] : [.sensorFps]
+        for field in fields {
+            shutterEditor.text.removeValue(forKey: field)
+            shutterEditor.validatedFields.remove(field)
+        }
+        // The rig label may include mode and operator notes. An FPS import
+        // may seed an unnamed rig, but only the rig editor replaces a label.
+        if shutterWorkspace.active.cameraLabel.isEmpty { configureShutterRig(cameraLabel: currentCamera.name) }
         persistShutterSettings()
         rememberShutterResult()
-        return (shutterSettings.sensorFps, shutterSettings.projectFps)
+        return (shutterSettings.sensorFps, includeProject ? shutterSettings.projectFps : nil)
     }
 
     /// Identical setups are added again on purpose: two cameras with one format both record.
-    /// The control's count and an accessibility announcement confirm the addition instead of
+    /// The summary count and an accessibility announcement confirm the addition instead of
     /// a banner, which would shift the page while the operator is working near the bottom.
     func addCurrentToSummary() {
-        guard canShareRecording else { return }
-        summary.add(settings, card: recordingTask == .runtime, rig: recordingRig)
+        guard canShareRecording, let backupPlan else { return }
+        summary.add(settings, card: recordingTask == .runtime, rig: recordingRig, backup: backupPlan)
         summaryAdditions += 1
     }
 
@@ -456,16 +603,15 @@ final class CalculatorStore {
         summary.remove(id)
     }
 
-    func clearSummary() {
-        summary.clear()
+    func clearSummary(dayID: UUID) {
+        summary.clear(dayID: dayID)
     }
 
     var summaryItems: [SummaryItem] { summary.items }
     var summaryTotalGb: Double { summary.totalGb }
 
     func readableSummary(storageUnit: StorageUnit) -> String {
-        let unknown = summary.entries.filter { $0.snapshot == nil }.map { $0.settings.cameraId + " · " + AppText.key("rate.unknown") }
-        return ([summary.activeDay.title, AppText.summaryText(items: summaryItems, total: summaryTotalGb, unit: summary.activeDay.archivedUnit ?? storageUnit)] + unknown).joined(separator: "\n")
+        summary.activeDay.title + "\n" + AppText.summaryText(summary, unit: summary.activeDay.archivedUnit ?? storageUnit)
     }
 
     func clearTransientState() {
@@ -524,6 +670,12 @@ final class CalculatorStore {
 
     private func updateFormatSettings(persisting: Bool = true, _ mutation: (inout CaptureSettings) -> Void) {
         var next = settings
+        // Changing a card or format is reversible until the operator confirms
+        // the fallback. A deliberate FPS selection overwrites this request below.
+        if let requestedCaptureFps {
+            if currentCamera.isStandaloneProRes { next.projectFps = requestedCaptureFps }
+            else { next.sensorFps = requestedCaptureFps }
+        }
         mutation(&next)
         commitFormatSettings(next, persisting: persisting)
     }
@@ -534,19 +686,18 @@ final class CalculatorStore {
         // Standalone ProRes records at project cadence. Its mirrored sensor value is not a user input.
         let usesProjectCadence = engine.camera(id: normalized.cameraId).isStandaloneProRes
         let adjusted = adjustedParameters(from: proposed, to: normalized, usesProjectCadence: usesProjectCadence)
-        if normalized.cameraId != settings.cameraId { needsCadenceReview = false }
+        let requestedFps = usesProjectCadence ? proposed.projectFps : proposed.sensorFps
+        let effectiveFps = usesProjectCadence ? normalized.projectFps : normalized.sensorFps
+        requestedCaptureFps = abs(requestedFps - effectiveFps) > 1 ? requestedFps : nil
         settings = normalized
-        if persisting { rememberCurrentCamera() }
         if !adjusted.isEmpty {
             var message = AppText.adjusted(parameters: adjusted)
-            let requestedFps = usesProjectCadence ? proposed.projectFps : proposed.sensorFps
-            let effectiveFps = usesProjectCadence ? normalized.projectFps : normalized.sensorFps
             if requestedFps != effectiveFps {
                 message += " \(DisplayFormat.fps(requestedFps)) → \(DisplayFormat.fps(effectiveFps)) fps"
-                needsCadenceReview = abs(requestedFps - effectiveFps) > 1
             }
             feedbackMessage = message
         }
+        if persisting { rememberCurrentCamera() }
     }
 
     private func adjustedParameters(from proposed: CaptureSettings, to normalized: CaptureSettings,
@@ -562,7 +713,9 @@ final class CalculatorStore {
     }
 
     private func rememberCurrentCamera() {
-        guard catalog.cameras.contains(where: { $0.id == settings.cameraId }) else { return }
+        // A pending compatibility adjustment must not become the saved format
+        // for Siri, relaunch, or a camera switch before the operator accepts it.
+        guard !needsCadenceReview, catalog.cameras.contains(where: { $0.id == settings.cameraId }) else { return }
         // Merge by camera ID against the latest persisted payload rather than
         // writing this window's stale copy over another window's edits.
         cameraMemories = Self.loadCameraMemories(defaults: defaults, catalog: catalog)
@@ -582,6 +735,7 @@ final class CalculatorStore {
 
     private func persistQuickStarts() {
         defaults.set(quickStartCameraIds, forKey: Self.quickStartKey)
+        NotificationCenter.default.post(name: Self.favoritesChanged, object: defaults)
     }
 
     private func persistCameraMemories() {

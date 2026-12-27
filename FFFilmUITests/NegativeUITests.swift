@@ -1,4 +1,4 @@
-#if os(iOS)
+#if DEBUG && os(iOS) && targetEnvironment(simulator)
 import XCTest
 import CoreImage
 import ImageIO
@@ -8,6 +8,10 @@ final class NegativeUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
     @MainActor private func openNegative(_ app: XCUIApplication, language: String = "en") {
+        // A failed comparison can leave a landscape scene or a remembered
+        // slide input. Each workflow starts from its own known calibration state.
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments += ["-fffilm.camera.home", "tools", "-fffilm.film-preview-input-type", "colorNegative"]
         app.launchArguments += ["-AppleLanguages", "(\(language))", "-AppleLocale", language == "en" ? "en_US" : "zh_CN"]
         app.launch()
         let title = language == "en" ? "Film Simulation" : "胶片模拟"
@@ -44,11 +48,16 @@ final class NegativeUITests: XCTestCase {
     @MainActor private func revealDocumentControl(_ element: XCUIElement, in app: XCUIApplication, towardBottom: Bool) {
         XCTAssertTrue(element.waitForExistence(timeout: 5))
         let top = app.navigationBars.firstMatch.frame.maxY
-        let bottom = app.tabBars.firstMatch.frame.minY
+        // On iPad the tab bar can share the top edge with the navigation bar.
+        let tabs = app.tabBars.firstMatch.frame
+        let bottom = tabs.minY > app.frame.midY ? tabs.minY : app.frame.maxY
+        let viewport = app.scrollViews.firstMatch
         for _ in 0..<4 {
             if element.isHittable, element.frame.midY > top, element.frame.midY < bottom { return }
-            let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.24))
-            let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.015, dy: 0.72))
+            // Stay inside the 12pt page gutter, even in landscape.
+            let margin = 6 / viewport.frame.width
+            let high = viewport.coordinate(withNormalizedOffset: CGVector(dx: margin, dy: 0.24))
+            let low = viewport.coordinate(withNormalizedOffset: CGVector(dx: margin, dy: 0.72))
             (towardBottom ? low : high).press(forDuration: 0.05, thenDragTo: towardBottom ? high : low)
         }
         XCTFail("Document control is outside the visible page: \(element)")
@@ -116,6 +125,7 @@ final class NegativeUITests: XCTestCase {
     }
 
     @MainActor func testExternalDocumentOpensFilmPreview() throws {
+        XCUIDevice.shared.orientation = .portrait
         let context = CIContext()
         var files: [URL] = []
         defer { for url in files { try? FileManager.default.removeItem(at: url) } }
@@ -124,12 +134,22 @@ final class NegativeUITests: XCTestCase {
                                 "-fffilm.film-preview-input-type", "colorNegative"]
         app.terminate()
         // Deliver real system document-open events, including a cold launch without visiting the tab.
-        for (width, height) in [(120, 80), (90, 130)] {
+        for (width, height, signal) in [(120, 80, false), (90, 130, false), (128, 96, true)] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("external-ui-\(UUID()).tiff")
             files.append(url)
-            try context.writeTIFFRepresentation(of: CIImage(color: CIColor(red: 0.7, green: 0.5, blue: 0.3))
-                .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)), to: url,
-                format: .RGBA16, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            let image = CIImage(color: CIColor(red: 0.7, green: 0.5, blue: 0.3))
+                .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+            let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            if signal {
+                let pixels = try XCTUnwrap(context.createCGImage(image, from: image.extent, format: .RGBA16, colorSpace: space))
+                let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 1, nil))
+                let tags = [kCGImagePropertyTIFFSoftware as String: "FFFilm",
+                            kCGImagePropertyTIFFImageDescription as String: "Apple Log 2 / Apple Gamut / 10-bit camera frame in 16-bit RGB"]
+                CGImageDestinationAddImage(destination, pixels, [kCGImagePropertyTIFFDictionary as String: tags] as CFDictionary)
+                XCTAssertTrue(CGImageDestinationFinalize(destination))
+            } else {
+                try context.writeTIFFRepresentation(of: image, to: url, format: .RGBA16, colorSpace: space)
+            }
             app.open(url)
             let dims = app.staticTexts["negative-dimensions"]
             XCTAssertTrue(dims.waitForExistence(timeout: 15), app.debugDescription)
@@ -149,7 +169,11 @@ final class NegativeUITests: XCTestCase {
                 revealDocumentControl(export, in: app, towardBottom: true)
                 export.tap()
                 let png = app.buttons["negative-export-png"]
-                XCTAssertTrue(png.waitForExistence(timeout: 5)); png.tap()
+                XCTAssertTrue(png.waitForExistence(timeout: 5))
+                let original = app.buttons["negative-export-signal"]
+                XCTAssertEqual(original.exists, signal)
+                XCTAssertEqual(png.label.contains("SDR"), signal)
+                (signal ? original : png).tap()
                 let close = app.buttons.matching(NSPredicate(format: "identifier == 'header.closeButton' OR label IN {'Close', '关闭'}")).firstMatch
                 XCTAssertTrue(close.waitForExistence(timeout: 25)); close.tap()
                 let type = app.descendants(matching: .any).matching(identifier: "negative-input-type").firstMatch
@@ -528,7 +552,9 @@ final class NegativeUITests: XCTestCase {
         if welcome.waitForExistence(timeout: 3) { welcome.tap() }
         let back = photos.buttons["PUOneUpBarButtonItemIdentifierDone"]
         if back.exists { back.tap() }
-        let libraryTab = photos.buttons["LibraryTab"]
+        // iPad Photos exposes both the floating tab and its nested button
+        // with this identifier. Both point to the same library destination.
+        let libraryTab = photos.buttons.matching(identifier: "LibraryTab").firstMatch
         if libraryTab.exists { libraryTab.tap() }
         let thumbnails = photos.images.matching(identifier: "PXGGridLayout-Info")
         XCTAssertTrue(thumbnails.firstMatch.waitForExistence(timeout: 10))
@@ -551,10 +577,17 @@ final class NegativeUITests: XCTestCase {
         XCTAssertTrue(target.waitForExistence(timeout: 5), photos.debugDescription)
         target.tap()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
-        let imported = app.staticTexts["negative-dimensions"]
+        // iPad may keep the calibrated source open alongside the photo it
+        // just received. They have identical dimensions, but different names.
+        let received = app.windows.containing(NSPredicate(format:
+            "identifier == 'negative-source-name' AND label != %@ AND label != ''", source.lastPathComponent)).firstMatch
+        XCTAssertTrue(received.waitForExistence(timeout: 10), app.debugDescription)
+        let imported = received.staticTexts["negative-dimensions"]
         XCTAssertTrue(imported.waitForExistence(timeout: 10))
         XCTAssertEqual(imported.label.filter(\.isNumber), "600800")
-        XCTAssertFalse(app.buttons["negative-export"].isEnabled)
+        let importedExport = received.buttons["negative-export"]
+        XCTAssertTrue(importedExport.exists)
+        XCTAssertFalse(importedExport.isEnabled)
     }
 }
 #endif

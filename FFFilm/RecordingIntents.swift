@@ -142,6 +142,25 @@ struct SummaryTotalIntent: AppIntent {
 }
 
 struct FFFilmShortcuts: AppShortcutsProvider {
+    // Xcode's App Shortcuts extractor skips individual expressions inside #if blocks.
+    // Keep each platform's shortcut list visible as a complete result builder.
+    #if os(iOS)
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: EstimateStorageIntent(), phrases: [
+            "Estimate storage with \(.applicationName)",
+            "Estimate \(\.$camera) storage with \(.applicationName)",
+        ], shortTitle: "intent.estimate.shortTitle", systemImageName: "externaldrive")
+        AppShortcut(intent: SummaryTotalIntent(), phrases: [
+            "\(.applicationName) summary total",
+            "Show the \(.applicationName) summary total",
+        ], shortTitle: "intent.summary.shortTitle", systemImageName: "sum")
+        AppShortcut(intent: OpenFilmCameraIntent(), phrases: [
+            "Open the film camera in \(.applicationName)",
+            "Open \(.applicationName) camera",
+        ], shortTitle: LocalizedStringResource("intent.camera.open", table: "CameraIntents"),
+           systemImageName: "camera.viewfinder")
+    }
+    #else
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: EstimateStorageIntent(), phrases: [
             "Estimate storage with \(.applicationName)",
@@ -152,4 +171,5 @@ struct FFFilmShortcuts: AppShortcutsProvider {
             "Show the \(.applicationName) summary total",
         ], shortTitle: "intent.summary.shortTitle", systemImageName: "sum")
     }
+    #endif
 }

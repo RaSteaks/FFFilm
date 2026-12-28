@@ -59,6 +59,46 @@
         }
       }
     },
+    "Open ${applicationName} camera" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Open ${applicationName} camera"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "用${applicationName}拍照"
+            ]
+          }
+        }
+      }
+    },
+    "Open the film camera in ${applicationName}" : {
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Open the film camera in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "打开${applicationName}胶片相机"
+            ]
+          }
+        }
+      }
+    },
     "Show the ${applicationName} summary total" : {
       "localizations" : {
         "zh-Hans" : {

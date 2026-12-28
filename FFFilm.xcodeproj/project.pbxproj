@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		82F7A501306107AD000ADBD9 /* FFFilmWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 82F7A502306107AD000ADBD9 /* FFFilmWidgets.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		82F7A4C4306107AD000ADBD9 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -21,18 +25,54 @@
 			remoteGlobalIDString = 82F7A4B5306107AC000ADBD9;
 			remoteInfo = FFFilm;
 		};
+		82F7A503306107AD000ADBD9 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 82F7A4AE306107AC000ADBD9 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 82F7A504306107AD000ADBD9;
+			remoteInfo = FFFilmWidgets;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		82F7A505306107AD000ADBD9 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				82F7A501306107AD000ADBD9 /* FFFilmWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		82F7A4B6306107AC000ADBD9 /* FFFilm.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FFFilm.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		82F7A4C3306107AD000ADBD9 /* FFFilmTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFFilmTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		82F7A4CD306107AD000ADBD9 /* FFFilmUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FFFilmUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		82F7A4F830610BBF000ADBD9 /* FFFilm.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = FFFilm.xctestplan; sourceTree = "<group>"; };
+		82F7A502306107AD000ADBD9 /* FFFilmWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FFFilmWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		82F7A50F306107AD000ADBD9 /* Exceptions for "FFFilm" folder in "FFFilm" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			platformFiltersByRelativePath = {
+				AppShortcuts.xcstrings = (ios, );
+				"macOS/AppShortcuts.xcstrings" = (macos, );
+			};
+			target = 82F7A4B5306107AC000ADBD9 /* FFFilm */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		82F7A4B8306107AC000ADBD9 /* FFFilm */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				82F7A50F306107AD000ADBD9 /* Exceptions for "FFFilm" folder in "FFFilm" target */,
+			);
 			path = FFFilm;
 			sourceTree = "<group>";
 		};
@@ -44,6 +84,16 @@
 		82F7A4D0306107AD000ADBD9 /* FFFilmUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = FFFilmUITests;
+			sourceTree = "<group>";
+		};
+		82F7A506306107AD000ADBD9 /* CameraShared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = CameraShared;
+			sourceTree = "<group>";
+		};
+		82F7A507306107AD000ADBD9 /* FFFilmWidgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = FFFilmWidgets;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -70,6 +120,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		82F7A508306107AD000ADBD9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -78,6 +135,8 @@
 			children = (
 				82F7A4F830610BBF000ADBD9 /* FFFilm.xctestplan */,
 				82F7A4B8306107AC000ADBD9 /* FFFilm */,
+				82F7A506306107AD000ADBD9 /* CameraShared */,
+				82F7A507306107AD000ADBD9 /* FFFilmWidgets */,
 				82F7A4C6306107AD000ADBD9 /* FFFilmTests */,
 				82F7A4D0306107AD000ADBD9 /* FFFilmUITests */,
 				82F7A4B7306107AC000ADBD9 /* Products */,
@@ -89,6 +148,7 @@
 			isa = PBXGroup;
 			children = (
 				82F7A4B6306107AC000ADBD9 /* FFFilm.app */,
+				82F7A502306107AD000ADBD9 /* FFFilmWidgets.appex */,
 				82F7A4C3306107AD000ADBD9 /* FFFilmTests.xctest */,
 				82F7A4CD306107AD000ADBD9 /* FFFilmUITests.xctest */,
 			);
@@ -105,13 +165,16 @@
 				82F7A4B2306107AC000ADBD9 /* Sources */,
 				82F7A4B3306107AC000ADBD9 /* Frameworks */,
 				82F7A4B4306107AC000ADBD9 /* Resources */,
+				82F7A505306107AD000ADBD9 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				82F7A509306107AD000ADBD9 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				82F7A4B8306107AC000ADBD9 /* FFFilm */,
+				82F7A506306107AD000ADBD9 /* CameraShared */,
 			);
 			name = FFFilm;
 			packageProductDependencies = (
@@ -166,6 +229,29 @@
 			productReference = 82F7A4CD306107AD000ADBD9 /* FFFilmUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		82F7A504306107AD000ADBD9 /* FFFilmWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 82F7A50A306107AD000ADBD9 /* Build configuration list for PBXNativeTarget "FFFilmWidgets" */;
+			buildPhases = (
+				82F7A50B306107AD000ADBD9 /* Sources */,
+				82F7A508306107AD000ADBD9 /* Frameworks */,
+				82F7A50C306107AD000ADBD9 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				82F7A506306107AD000ADBD9 /* CameraShared */,
+				82F7A507306107AD000ADBD9 /* FFFilmWidgets */,
+			);
+			name = FFFilmWidgets;
+			packageProductDependencies = (
+			);
+			productName = FFFilmWidgets;
+			productReference = 82F7A502306107AD000ADBD9 /* FFFilmWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -177,6 +263,9 @@
 				LastUpgradeCheck = 2630;
 				TargetAttributes = {
 					82F7A4B5306107AC000ADBD9 = {
+						CreatedOnToolsVersion = 26.3;
+					};
+					82F7A504306107AD000ADBD9 = {
 						CreatedOnToolsVersion = 26.3;
 					};
 					82F7A4C2306107AD000ADBD9 = {
@@ -194,6 +283,7 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				"zh-Hans",
 				Base,
 			);
 			mainGroup = 82F7A4AD306107AC000ADBD9;
@@ -204,6 +294,7 @@
 			projectRoot = "";
 			targets = (
 				82F7A4B5306107AC000ADBD9 /* FFFilm */,
+				82F7A504306107AD000ADBD9 /* FFFilmWidgets */,
 				82F7A4C2306107AD000ADBD9 /* FFFilmTests */,
 				82F7A4CC306107AD000ADBD9 /* FFFilmUITests */,
 			);
@@ -226,6 +317,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		82F7A4CB306107AD000ADBD9 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		82F7A50C306107AD000ADBD9 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -256,6 +354,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		82F7A50B306107AD000ADBD9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -268,6 +373,12 @@
 			isa = PBXTargetDependency;
 			target = 82F7A4B5306107AC000ADBD9 /* FFFilm */;
 			targetProxy = 82F7A4CE306107AD000ADBD9 /* PBXContainerItemProxy */;
+		};
+		82F7A509306107AD000ADBD9 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilter = ios;
+			target = 82F7A504306107AD000ADBD9 /* FFFilmWidgets */;
+			targetProxy = 82F7A503306107AD000ADBD9 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -311,6 +422,7 @@
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				FFFILM_CAMERA_APP_GROUP = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -373,6 +485,7 @@
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				FFFILM_CAMERA_APP_GROUP = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -395,6 +508,7 @@
 				ALLOW_TARGET_PLATFORM_SPECIALIZATION = YES;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = "$(FFFILM_CAMERA_ENTITLEMENTS_$(FFFILM_CAMERA_APP_GROUP))";
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = Configuration/FFFilm.macOS.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -417,6 +531,7 @@
 				"ENABLE_USER_SELECTED_FILES[sdk=macosx*]" = readwrite;
 				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = (
 					InfoPlist.xcstrings,
+					CameraIntents.xcstrings,
 					CameraStocksLog2.plist,
 					Gold200Response.plist,
 					FilmDensity.plist,
@@ -425,6 +540,7 @@
 					SPEKTRAFILM_LICENSE.txt,
 					CHANGELOG.txt,
 				);
+				FFFILM_CAMERA_ENTITLEMENTS_YES = Configuration/FFFilm.iOS.entitlements;
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Configuration/FFFilm.iOS.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Configuration/FFFilm.iOS.plist;
@@ -452,10 +568,12 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
+				"REGISTER_APP_GROUPS[sdk=iphone*]" = "$(FFFILM_CAMERA_APP_GROUP)";
 				SDKROOT = auto;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
 				SUPPORTS_MACCATALYST = NO;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphone*]" = "$(inherited) FFFILM_CAMERA_APP_GROUP_$(FFFILM_CAMERA_APP_GROUP)";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -471,6 +589,7 @@
 				ALLOW_TARGET_PLATFORM_SPECIALIZATION = YES;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = "$(FFFILM_CAMERA_ENTITLEMENTS_$(FFFILM_CAMERA_APP_GROUP))";
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = Configuration/FFFilm.macOS.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -493,6 +612,7 @@
 				"ENABLE_USER_SELECTED_FILES[sdk=macosx*]" = readwrite;
 				"EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*]" = (
 					InfoPlist.xcstrings,
+					CameraIntents.xcstrings,
 					CameraStocksLog2.plist,
 					Gold200Response.plist,
 					FilmDensity.plist,
@@ -501,6 +621,7 @@
 					SPEKTRAFILM_LICENSE.txt,
 					CHANGELOG.txt,
 				);
+				FFFILM_CAMERA_ENTITLEMENTS_YES = Configuration/FFFilm.iOS.entitlements;
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_FILE[sdk=iphoneos*]" = Configuration/FFFilm.iOS.plist;
 				"INFOPLIST_FILE[sdk=iphonesimulator*]" = Configuration/FFFilm.iOS.plist;
@@ -528,10 +649,12 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
+				"REGISTER_APP_GROUPS[sdk=iphone*]" = "$(FFFILM_CAMERA_APP_GROUP)";
 				SDKROOT = auto;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";
 				SUPPORTS_MACCATALYST = NO;
+				"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphone*]" = "$(inherited) FFFILM_CAMERA_APP_GROUP_$(FFFILM_CAMERA_APP_GROUP)";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -639,6 +762,74 @@
 			};
 			name = Release;
 		};
+		82F7A50D306107AD000ADBD9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(FFFILM_CAMERA_ENTITLEMENTS_$(FFFILM_CAMERA_APP_GROUP))";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = HF4Y6246CT;
+				ENABLE_PREVIEWS = YES;
+				FFFILM_CAMERA_ENTITLEMENTS_YES = Configuration/FFFilmWidgets.entitlements;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Configuration/FFFilmWidgets.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FFFilm;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm.Widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = "$(FFFILM_CAMERA_APP_GROUP)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) FFFILM_WIDGET_EXTENSION FFFILM_CAMERA_APP_GROUP_$(FFFILM_CAMERA_APP_GROUP)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		82F7A50E306107AD000ADBD9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(FFFILM_CAMERA_ENTITLEMENTS_$(FFFILM_CAMERA_APP_GROUP))";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = HF4Y6246CT;
+				ENABLE_PREVIEWS = YES;
+				FFFILM_CAMERA_ENTITLEMENTS_YES = Configuration/FFFilmWidgets.entitlements;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Configuration/FFFilmWidgets.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = FFFilm;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 1.1.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rasteaks.FFFilm.Widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = "$(FFFILM_CAMERA_APP_GROUP)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) FFFILM_WIDGET_EXTENSION FFFILM_CAMERA_APP_GROUP_$(FFFILM_CAMERA_APP_GROUP)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -674,6 +865,15 @@
 			buildConfigurations = (
 				82F7A4DE306107AD000ADBD9 /* Debug */,
 				82F7A4DF306107AD000ADBD9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		82F7A50A306107AD000ADBD9 /* Build configuration list for PBXNativeTarget "FFFilmWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				82F7A50D306107AD000ADBD9 /* Debug */,
+				82F7A50E306107AD000ADBD9 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

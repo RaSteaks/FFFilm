@@ -1,18 +1,50 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "widget.camera.description" : {
+    "widget.camera.accessibilityHint" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open the film camera."
+            "value" : "Opens the viewfinder."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开胶片相机。"
+            "value" : "打开取景器"
+          }
+        }
+      }
+    },
+    "widget.camera.accessibilityLabel %@ %lld %lld %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Film Camera, %1$@, roll %2$lld, next frame %3$lld of %4$lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "胶片相机，%1$@，第 %2$lld 卷，下一张第 %3$lld 张，共 %4$lld 张"
+          }
+        }
+      }
+    },
+    "widget.camera.description" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shows the loaded film and the next frame. Tap to open the viewfinder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示当前胶卷和下一张，点按直接进入取景器。"
           }
         }
       }
@@ -29,6 +61,54 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "胶片相机"
+          }
+        }
+      }
+    },
+    "widget.control.actionHint" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Viewfinder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开取景器"
+          }
+        }
+      }
+    },
+    "widget.control.currentFilm" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Current Film"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前胶卷"
+          }
+        }
+      }
+    },
+    "widget.control.description" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the FFFilm film camera."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开 FFFilm 胶片相机。"
           }
         }
       }

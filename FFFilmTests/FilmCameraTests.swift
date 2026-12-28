@@ -4,6 +4,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import ImageIO
+import SwiftUI
 import Testing
 import UIKit
 @testable import FFFilm
@@ -1730,30 +1731,57 @@ struct FilmCameraTests {
         try Data(#"{"exposures":{"gold200":35,"cine50d":38},"pending":[],"submitted":[]}"#.utf8)
             .write(to: folder.appending(path: "rolls.json"))
         let library = CameraAlbumProbe()
-        let queue = CameraDelivery(root: folder, library: library)
+        let suite = "camera.widget.project." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CameraWidgetStore(directory: folder)
+        let preferences = CameraPreferences(defaults: defaults)
+        preferences.stock = .gold200
+        var refreshes: [Bool] = []
+        let publisher = CameraWidgetPublisher(preferences: preferences, store: store) { refreshes.append($0) }
+        let queue = CameraDelivery(root: folder, library: library, widgets: publisher)
         await queue.loadAlbum()
         await queue.activate()
+        await publisher.lastWrite?.value
+        #expect(store.read()?.position.label == "001 · 36/36")
+        preferences.stock = .cine50d
+        await publisher.lastWrite?.value
+        #expect(store.read()?.position.label == "002 · 03/36")
+        preferences.stock = .triX400
+        preferences.stock = .gold200
+        await publisher.lastWrite?.value
+        #expect(store.read()?.stock == .gold200)
         let previous = queue.currentProject
         #expect(previous.name == nil && queue.albumReady && queue.album.isEmpty)
         #expect(queue.position(.gold200).label == "001 · 36/36" && queue.position(.cine50d).label == "002 · 03/36")
         let data = try jpeg()
         let date = Date(timeIntervalSinceReferenceDate: 818_000_000.125)
         queue.suspend()
+        #expect(refreshes.last == true)
         try #require(queue.beginCapture())
         await #expect(throws: CameraPhotoError.unavailable) { try await queue.createProject(named: "Busy") }
         await #expect(throws: CameraPhotoError.unavailable) { try await queue.deleteProject(previous.id) }
         let old = try await queue.accept(data, recipe: recipe(), date: date)
         #expect(old.position.frame == 36 && old.projectID == previous.id)
+        await publisher.lastWrite?.value
+        #expect(store.read()?.position.label == "002 · 01/36" && store.read()?.position.completedFraction == 0)
+        #expect(refreshes.last == false)
         await #expect(throws: CameraPhotoError.unavailable) { try await queue.createProject(named: "  ") }
         await #expect(throws: CameraPhotoError.unavailable) { try await queue.selectProject(UUID()) }
         try await queue.createProject(named: "  Night Walk  ")
         let night = queue.currentProject
+        await publisher.lastWrite?.value
+        let empty = try #require(store.read())
+        #expect(empty.stock == .gold200 && empty.position.label == "001 · 01/36")
+        let refreshCount = refreshes.count
         await #expect(throws: CameraPhotoError.projectHasPendingPhotos) { try await queue.deleteProject(previous.id) }
         #expect(night.name == "Night Walk" && queue.projects == [previous, night])
         #expect(old.projectLabel(in: queue.projects).contains(previous.albumTitle))
         #expect(FilmStock.allCases.allSatisfy { queue.position($0) == RollPosition() })
         try #require(queue.beginCapture())
         let first = try await queue.accept(data, recipe: recipe(.cine50d), date: date.addingTimeInterval(30))
+        await publisher.lastWrite?.value
+        #expect(store.read() == empty && refreshes.count == refreshCount)
         try #require(queue.beginCapture())
         let second = try await queue.accept(data, recipe: recipe(), date: date.addingTimeInterval(10))
         #expect(first.position.frame == 1 && second.position.frame == 1 && queue.album.isEmpty)
@@ -2098,9 +2126,16 @@ struct FilmCameraTests {
         #expect(repaired.exposures["gold200"] == 1 && repaired.submitted == [shot.id])
         try files.removeItem(at: main)
         try files.removeItem(at: folder.appendingPathComponent("rolls-recovery.json"))
-        let queue = CameraDelivery(root: folder, library: CameraAlbumProbe())
+        let store = CameraWidgetStore(directory: folder)
+        try store.write(.gallery)
+        let publisher = CameraWidgetPublisher(preferences: CameraPreferences(), store: store) { _ in
+            Issue.record("An unavailable ledger must not refresh the widget")
+        }
+        let queue = CameraDelivery(root: folder, library: CameraAlbumProbe(), widgets: publisher)
         await queue.activate()
+        await publisher.lastWrite?.value
         #expect(queue.archiveUnavailable && !queue.canAccept)
+        #expect(store.read() == .gallery)
         #expect(try Data(contentsOf: archive.original(shot)) == data)
     }
 
@@ -2131,8 +2166,22 @@ struct FilmCameraTests {
         let files = FileManager.default
         defer { try? files.removeItem(at: folder) }
         let library = CameraAlbumProbe()
-        let queue = CameraDelivery(root: folder, library: library, retryDelays: [.seconds(30)])
+        let suite = "camera.widget.staging." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = CameraWidgetStore(directory: folder)
+        try store.write(.gallery)
+        let preferences = CameraPreferences(defaults: defaults)
+        let publisher = CameraWidgetPublisher(preferences: preferences, store: store) { _ in }
+        let queue = CameraDelivery(root: folder, library: library, retryDelays: [.seconds(30)], widgets: publisher)
+        preferences.stock = .cine800t
+        await publisher.lastWrite?.value
+        #expect(store.read() == .gallery)
         await queue.activate()
+        await publisher.lastWrite?.value
+        let initial = try #require(store.read())
+        #expect(initial.stock == .cine800t && initial.position.frame == 1)
         let blocker = folder.appendingPathComponent("rolls-recovery.json")
         try files.createDirectory(at: blocker, withIntermediateDirectories: false)
         let data = try jpeg()
@@ -2144,6 +2193,8 @@ struct FilmCameraTests {
         }
         #expect(queue.waitingForStorage && !queue.archiveUnavailable && !queue.beginCapture())
         #expect(queue.position(.cine800t).frame == 1 && queue.pending.isEmpty)
+        await publisher.lastWrite?.value
+        #expect(store.read() == initial)
         try files.removeItem(at: blocker)
         if manualRetry {
             await queue.retryStaging()
@@ -2153,6 +2204,8 @@ struct FilmCameraTests {
         }
         try await waitFor { !queue.busy && queue.pending.isEmpty }
         #expect(queue.canAccept && !queue.waitingForStorage && queue.position(.cine800t).frame == 2)
+        await publisher.lastWrite?.value
+        #expect(store.read()?.position.frame == 2)
         #expect(library.batches.count == 1 && library.batches.first?.last == data)
     }
 
@@ -2961,6 +3014,105 @@ struct FilmCameraTests {
         try expectMark(point)
         model.setZoom(1.5)
         try expectMark(CGPoint(x: 0.05, y: 0.8))
+    }
+
+    @Test func cameraLinksAndIntentsChooseOneSceneAndBypassTheHomeChoice() throws {
+        let link = try #require(URL(string: "fffilm://camera"))
+        let configuration = try #require(URL(string: "fffilm://configuration?camera=alexa35"))
+        let untrusted = try #require(URL(string: "fffilm://camera?stock=triX400"))
+        let intent = OpenFilmCameraIntent(target: .portra400)
+        #expect(intent.contentIdentifier == link.absoluteString)
+        for home: CameraHome? in [nil, .camera, .tools] {
+            let fromLink = CameraLaunchRouter(home: home)
+            #expect(!fromLink.handleCameraURL(untrusted) && fromLink.request == nil)
+            #expect(fromLink.handleCameraURL(link))
+            #expect(fromLink.startPage == .camera && !fromLink.showsFilmCamera && !fromLink.awaitingLaunchURL)
+            #expect(fromLink.request?.target == .current)
+            let fromIntent = CameraLaunchRouter(home: home)
+            fromIntent.open(intent.target)
+            #expect(fromIntent.startPage == .camera && !fromIntent.showsFilmCamera)
+            #expect(fromIntent.request?.target == .portra400)
+            // A later document or configuration must win before the camera authorizes.
+            #expect(!fromIntent.handleCameraURL(configuration))
+            #expect(!fromIntent.handleCameraURL(URL(filePath: "/test.tiff")))
+            fromIntent.show(.tools)
+            #expect(!fromIntent.confirmCameraHome() && fromIntent.request == nil)
+        }
+
+        let first = CameraLaunchRouter(home: .tools)
+        let second = CameraLaunchRouter(home: .tools)
+        let handoff = CameraIntentHandoff()
+        handoff.deliver(.gold200)
+        handoff.deliver(intent.target)
+        handoff.phaseChanged(.active, in: first)
+        handoff.phaseChanged(.active, in: second)
+        #expect(first.request?.target == .portra400 && second.request == nil)
+        second.finishLaunch()
+        handoff.deliver(.triX400)
+        #expect(first.request?.target == .triX400 && !second.showingCamera)
+        handoff.phaseChanged(.background, in: first)
+        let sheet = UUID()
+        let editor = UUID()
+        second.setPresentation(sheet, visible: true, canDismiss: true)
+        second.setPresentation(editor, visible: true)
+        handoff.deliver(.current)
+        #expect(second.request?.target == .current && second.dismissRequest == nil && !second.showsFilmCamera)
+        second.setPresentation(editor, visible: false)
+        #expect(second.dismissRequest != nil && !second.showsFilmCamera)
+        second.setPresentation(sheet, visible: false)
+        #expect(second.showsFilmCamera && first.request?.target == .triX400)
+        handoff.phaseChanged(.inactive, in: second)
+        handoff.deliver(.cine800t)
+        handoff.cancelPending()
+        second.cancelRequest()
+        handoff.phaseChanged(.active, in: second)
+        #expect(second.request == nil)
+    }
+
+    @Test func externalFilmChoiceWaitsOnlyForTheShutterAndHonorsTheLatestRequest() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.launch." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let preferences = CameraPreferences(defaults: defaults)
+        let delivery = CameraDelivery(root: folder, library: CameraAlbumProbe())
+        await delivery.activate()
+        let model = FilmCameraModel(preferences: preferences, delivery: delivery, hardware: CameraFixture())
+        let router = CameraLaunchRouter(home: preferences.home)
+        router.open(.provia100f)
+        router.applyRequest(to: model)
+        #expect(preferences.stock == .provia100f && preferences.home == nil)
+        model.start()
+        defer { model.stop() }
+        try await waitFor { model.canShoot }
+        // A different window has reserved the active roll. "Current" supersedes a fixed film.
+        try #require(delivery.beginCapture())
+        router.open(.cine800t)
+        router.applyRequest(to: model)
+        #expect(preferences.stock == .provia100f && router.request != nil)
+        router.open(.current)
+        router.applyRequest(to: model)
+        delivery.releaseCapture()
+        router.applyRequest(to: model)
+        #expect(preferences.stock == .provia100f && router.request == nil)
+
+        delivery.suspend()
+        model.takePhoto()
+        try #require(model.shooting)
+        router.open(.gold200)
+        router.applyRequest(to: model)
+        router.open(.triX400)
+        router.applyRequest(to: model)
+        #expect(preferences.stock == .provia100f)
+        try await waitFor { !model.shooting && !delivery.reserving }
+        router.applyRequest(to: model)
+        #expect(delivery.pending.first?.recipe.stock == .provia100f)
+        #expect(preferences.stock == .triX400 && router.request == nil)
+        #expect(CameraPreferences(defaults: defaults).stock == .triX400)
+        try await waitFor { model.canShoot }
     }
 
     @Test func returningDuringAcquisitionKeepsOriginalRecipeAndHandsOffOnce() async throws {

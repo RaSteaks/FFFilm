@@ -26,7 +26,13 @@ final class CameraPreferences {
     var home: CameraHome? {
         didSet { defaults.set(home?.rawValue, forKey: CameraPreference.home) }
     }
-    var stock: FilmStock { didSet { defaults.set(stock.rawValue, forKey: CameraPreference.stock) } }
+    @ObservationIgnored var stockDidChange: (() -> Void)?
+    var stock: FilmStock {
+        didSet {
+            defaults.set(stock.rawValue, forKey: CameraPreference.stock)
+            if stock != oldValue { stockDidChange?() }
+        }
+    }
     var aspect: PhotoAspect { didSet { defaults.set(aspect.rawValue, forKey: CameraPreference.aspect) } }
     var metering: CameraMeteringMode { didSet { defaults.set(metering.rawValue, forKey: CameraPreference.metering) } }
     var mirror: Bool { didSet { defaults.set(mirror, forKey: CameraPreference.mirror) } }

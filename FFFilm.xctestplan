@@ -9,6 +9,12 @@
     }
   ],
   "defaultOptions" : {
+    "environmentVariableEntries" : [
+      {
+        "key" : "FFFILM_DISABLE_WIDGET_WRITES",
+        "value" : "1"
+      }
+    ],
     "language" : "zh-Hans",
     "performanceAntipatternCheckerEnabled" : true,
     "region" : "CN",

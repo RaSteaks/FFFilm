@@ -114,6 +114,7 @@ struct DeliveryNotice: View {
             }
         }
         .sheet(isPresented: $reviewing) { DeliveryReview(delivery: delivery) }
+        .cameraLaunchBarrier(while: reviewing)
     }
 
     private var reviewButton: some View {

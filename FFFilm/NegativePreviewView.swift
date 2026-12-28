@@ -73,6 +73,12 @@ struct NegativePreviewView: View {
             .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showsLookOptions) { lookOptionsSheet }
+        .cameraLaunchBarrier(while: showsCameraSettings || showsLookOptions) {
+            showsCameraSettings = false
+            showsLookOptions = false
+        }
+        .cameraLaunchBarrier(while: showsFiles || showsPhotos || store.share != nil)
+        .cameraLaunchBarrier(while: store.photoNotice != nil) { store.photoNotice = nil }
         .onChange(of: displayedLook) { _, _ in
             if !store.isCamera { store.resetDisplayFailure() }
         }

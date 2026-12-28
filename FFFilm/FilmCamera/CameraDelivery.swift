@@ -22,7 +22,7 @@ final class CameraDelivery {
             return CameraDelivery(root: fixture.root, library: fixture)
         }
         #endif
-        return CameraDelivery(root: base, library: NegativePhotoLibrary())
+        return CameraDelivery(root: base, library: NegativePhotoLibrary(), widgets: .live())
     }()
 
     enum Issue: Equatable {
@@ -62,6 +62,7 @@ final class CameraDelivery {
     private let viewer = CameraPhotoProcessor()
     private let library: any CameraPhotoSaving
     private let background: any CameraBackgroundTasks
+    private let widgets: CameraWidgetPublisher?
     private var counts: [String: Int] = [:]
     private var issues: [UUID: Issue] = [:]
     private(set) var failureCauses: [UUID: FailureCause] = [:]
@@ -86,12 +87,14 @@ final class CameraDelivery {
     @ObservationIgnored private var backgroundExpired = false
 
     init(root: URL, library: any CameraPhotoSaving, retryDelays: [Duration] = [.seconds(2), .seconds(8), .seconds(30)],
-         background: (any CameraBackgroundTasks)? = nil) {
+         background: (any CameraBackgroundTasks)? = nil, widgets: CameraWidgetPublisher? = nil) {
         archive = CameraPhotoArchive(root: root)
         albumReader = CameraAlbumReader(root: root)
         self.library = library
         self.background = background ?? UIApplication.shared
         self.retryDelays = retryDelays
+        self.widgets = widgets
+        widgets?.preferences.stockDidChange = { [weak self] in self?.publishPosition() }
     }
 
     var firstIssue: (shot: CameraShot, issue: Issue)? { unresolved.first }
@@ -134,6 +137,12 @@ final class CameraDelivery {
         RollPosition(exposures: counts[stock.rawValue, default: 0])
     }
 
+    private func publishPosition() {
+        // Until open() succeeds, the empty in-memory ledger isn't evidence of a new roll.
+        guard ready, !archiveUnavailable, let widgets else { return }
+        widgets.publish(position: position(widgets.preferences.stock))
+    }
+
     // A shutter owns the active roll from reservation through staging. Once
     // staged, even an unresolved Photos job has its own durable project ID.
     var canChangeProject: Bool { ready && !switchingProject && !reserving && unwritten == nil }
@@ -164,6 +173,7 @@ final class CameraDelivery {
         let previous = currentProject.id
         restoreProjects(snapshot)
         guard currentProject.id != previous else { return }
+        publishPosition()
         album = []
         albumReady = false
         albumUnavailable = false
@@ -211,6 +221,7 @@ final class CameraDelivery {
 
     func activate() async {
         foreground = true
+        widgets?.foreground = true
         backgroundExpired = false
         guard !opening else { return }
         if !ready {
@@ -228,6 +239,7 @@ final class CameraDelivery {
                 }
                 ready = true
                 archiveUnavailable = false
+                publishPosition()
                 if albumRequested { await loadAlbum() }
             } catch {
                 archiveUnavailable = true
@@ -248,6 +260,7 @@ final class CameraDelivery {
 
     func suspend() {
         foreground = false
+        widgets?.foreground = false
         cancelRetries()
         if !busy { endBackgroundTime() }
     }
@@ -309,6 +322,7 @@ final class CameraDelivery {
         unwritten = nil
         attempts[.staging] = nil
         counts[recipe.stock.rawValue] = shot.position.exposuresBeforeShot + 1
+        publishPosition()
         pending.append(shot)
         drain()
         return shot

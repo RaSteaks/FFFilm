@@ -38,6 +38,16 @@ If a staged photo keeps failing, open **Check** to export the original to Files 
 
 Held sideways, iPhone keeps its portrait layout like the system camera: controls stay put and only symbols and short labels turn upright. iPad switches to a side-column layout in landscape. Choose the preferred still format under Settings → Capture format in the six-dot menu; Apple ProRAW is the default. The choice carries across lenses and launches. A lens without it uses the next format in the order **Apple ProRAW → Bayer RAW → PHOTO**, and the mark at the top of the finder shows the format in use. Auto requests the largest photo size. Manual and locked exposures preserve shutter speed and ISO, which can reduce resolution. Originals are DNG for RAW and JPEG for PHOTO. The camera uses a light reading from the finder at shutter time to align still exposure before film processing. Image detail comes from the full still and the original file stays intact. The film engine converts all sources to linear Apple Gamut. GOLD 200 has separate layer exposure, development and printing stages. Finished images use Display P3. See the [colour pipeline and capture notes](docs/film-camera.md). Camera colour tables derived from [spektrafilm](https://github.com/andreavolpato/spektrafilm) by Andrea Volpato carry a separate [CC BY-SA 4.0 licence](FFFilm/FilmCamera/SPEKTRAFILM_LICENSE.txt). See the [changes](FFFilm/FilmCamera/CHANGELOG.txt).
 
+### Open the finder directly on iPhone
+
+- **Home Screen** — Touch and hold an empty area, choose Edit → Add Widget, search for FFFilm and add the small Film Camera widget.
+- **Lock Screen** — Touch and hold the Lock Screen, then choose Customize → Lock Screen. Tap the date line above the clock or the widget area below it to add FFFilm. To replace a bottom control, remove it and tap + to choose FFFilm’s Film Camera.
+- **Control Center** — Tap + → Add a Control and search for FFFilm. Edit the control to use Current Film or choose a particular stock.
+- **Action button** — On supported iPhones, go to Settings → Action Button and choose the Film Camera control or a shortcut. Press and hold the button to open the finder.
+- **Shortcuts, Siri and Spotlight** — Add FFFilm’s Open Film Camera action in Shortcuts and optionally choose a film. Search for the action in Spotlight or say “Open the film camera in FFFilm” to Siri. You can assign a saved shortcut under Settings → Accessibility → Touch → Back Tap.
+
+The widget shows the current project’s film and next frame. System updates can lag behind the app, so tapping always uses the latest selection in FFFilm. A stock chosen through a control or shortcut stays selected for future shots. Opening the finder leaves your home preference unchanged and never fires the shutter. Unlock the device when prompted and grant camera access on first use. Launching with the physical Camera Control and shooting while locked are currently unsupported.
+
 ## Features
 
 **Recording** — camera, format and cadence in; rate and storage out.

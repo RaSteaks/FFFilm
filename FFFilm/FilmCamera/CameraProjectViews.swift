@@ -200,6 +200,7 @@ private struct CameraProjectCreation: ViewModifier {
             .onChange(of: isPresented) { _, presented in
                 if presented { name = "" }
             }
+            .cameraLaunchBarrier(while: isPresented)
             .onChange(of: name) { _, text in
                 if text.count > Self.limit { name = String(text.prefix(Self.limit)) }
             }

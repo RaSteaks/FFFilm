@@ -35,6 +35,7 @@ struct FilmCameraView: View {
     /// Each switch turns its symbol by another half.
     @State private var flips = 0
     @Environment(\.dismiss) private var dismiss
+    @Environment(CameraLaunchRouter.self) private var launch
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var textSize
@@ -76,6 +77,21 @@ struct FilmCameraView: View {
         .interactiveDismissDisabled()
         .accessibilityAction(.escape) {
             if tray != nil { tray = nil } else { returnToTool() }
+        }
+        .onChange(of: launch.finderRequest?.id, initial: true) { _, request in
+            guard request != nil else { return }
+            // Reuse this finder and its live camera. A second open only clears transient controls.
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                panel = nil
+                tray = nil
+                zoom.dismiss()
+                launch.applyRequest(to: model)
+            }
+        }
+        .onChange(of: model.shooting || model.delivery.reserving) { _, occupied in
+            if !occupied { launch.applyRequest(to: model) }
         }
         .onChange(of: phase, initial: true) { old, state in
             if state == .background { model.stop(); return }
@@ -123,6 +139,7 @@ struct FilmCameraView: View {
 
     private func returnToTool() {
         if panel != nil { panel = nil; return }
+        launch.cancelRequest()
         let dismiss = dismiss
         model.requestReturn(onReturn ?? { dismiss() })
     }

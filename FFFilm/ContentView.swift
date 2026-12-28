@@ -9,9 +9,6 @@ import UIKit
 @MainActor private final class WindowWorkspaces {
     lazy var calculator = CalculatorStore()
     #if os(iOS)
-    // This flag arbitrates cold URL delivery. Resolving it changes no
-    // visible state and need not rebuild the camera's controls.
-    var awaitingLaunchURL = true
     lazy var negative: NegativeStore = {
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["NEGATIVE_UI_CAMERA"] == "1" {
@@ -44,8 +41,8 @@ struct ContentView: View {
     @State private var presentsConfiguration = false
     #if os(iOS)
     @State private var selectedTab: MobileTab = .rate
-    @State private var startPage: CameraHome? = CameraPreferences.shared.home
-    @State private var showsFilmCamera = false
+    @EnvironmentObject private var cameraScene: CameraLaunchScene
+    private var camera: CameraLaunchRouter { cameraScene.router }
     @State private var configurationFromCamera = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #else
@@ -67,20 +64,21 @@ struct ContentView: View {
         // native regular-width list/detail presentation and window adaptation.
         .onOpenURL { url in
             #if os(iOS)
+            if #unavailable(iOS 26) { CameraIntentHandoff.shared.cancelPending() }
+            if camera.handleCameraURL(url) { return }
             // An explicit incoming document or hand-off takes precedence over
             // the default homepage, without overwriting the user's preference.
-            let wasCameraHome = startPage == .camera && !workspaces.awaitingLaunchURL
-            workspaces.awaitingLaunchURL = false
-            startPage = .tools
+            let wasCameraHome = camera.startPage == .camera && !camera.awaitingLaunchURL
+            camera.show(.tools)
             #endif
             if url.scheme?.lowercased() == "fffilm" {
                 linkedSettings = store.configuration(from: url)
                 #if os(iOS)
                 // Wait for the cover to actually dismiss. UIKit cannot present
                 // an alert from the workspace while it still has a presented camera.
-                if showsFilmCamera {
+                if camera.showsFilmCamera {
                     configurationFromCamera = true
-                    showsFilmCamera = false
+                    camera.showsFilmCamera = false
                     return
                 }
                 configurationFromCamera = wasCameraHome
@@ -89,7 +87,9 @@ struct ContentView: View {
             } else {
                 #if os(iOS)
                 configurationFromCamera = false
-                showsFilmCamera = false
+                presentsConfiguration = false
+                linkedSettings = nil
+                camera.showsFilmCamera = false
                 showsCameras = false; selectedTab = .negative
                 workspaces.negative.openExternalFile(url)
                 #endif
@@ -110,7 +110,7 @@ struct ContentView: View {
                 #if os(iOS)
                 if configurationFromCamera {
                     configurationFromCamera = false
-                    showsFilmCamera = true
+                    camera.showsFilmCamera = true
                 }
                 #endif
             }
@@ -120,6 +120,17 @@ struct ContentView: View {
                 Text("\(result.camera.name) · \(result.resolution.label) · \(result.codec.name) · \(DisplayFormat.fps(result.captureFps)) fps · \(result.media.label) · \(DisplayFormat.plannedDuration(value.shootHours))")
             } else { Text("handoff.invalid") }
         }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: presentsConfiguration) {
+            configurationFromCamera = false
+            presentsConfiguration = false
+            linkedSettings = nil
+        }
+        .cameraIntentReceiver(camera, phase: scenePhase)
+        .handlesExternalEvents(preferring: camera.showingCamera ? [CameraLaunchURL.camera.absoluteString] : [],
+                               allowing: [CameraLaunchURL.camera.absoluteString])
+        .environment(camera)
+        #endif
         .tint(Palette.text)
         .workbenchSwitches()
         .preferredColorScheme(.dark)
@@ -130,7 +141,7 @@ struct ContentView: View {
             #if os(iOS)
             mobileTabs
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if !showsFilmCamera { DeliveryNotice(delivery: .shared) }
+                    if !camera.showsFilmCamera { DeliveryNotice(delivery: .shared) }
                 }
                 .sensoryFeedback(.selection, trigger: selectedTab)
                 .onChange(of: selectedTab) { _, tab in
@@ -177,6 +188,9 @@ struct ContentView: View {
             if phase == .active { store.summary.refreshIfNeeded() }
         }
         .sheet(isPresented: $showsCameras) { CameraLibraryView(store: store) }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: showsCameras) { showsCameras = false }
+        #endif
         .onChange(of: store.catalogSelection) { _, _ in showsCameras = false }
         // Every add-to-summary control (meter, panel, header, macOS toolbar) shares one confirmation.
         .sensoryFeedback(.success, trigger: store.summaryAdditions)
@@ -221,33 +235,42 @@ struct ContentView: View {
     }
 
     private var mobileWorkspace: some View {
-        Group {
-            switch startPage {
-            case nil:
-                CameraHomeChoice { home in
-                    CameraPreferences.shared.home = home
-                    workspaces.awaitingLaunchURL = false
-                    startPage = home
+        @Bindable var route = camera
+        return Group {
+            if camera.awaitingLaunchURL && camera.startPage != .camera {
+                // Do not construct the tools or briefly show the home picker under a cold deep link.
+                Color.black.ignoresSafeArea()
+            } else {
+                switch camera.startPage {
+                case nil:
+                    CameraHomeChoice { home in
+                        CameraPreferences.shared.home = home
+                        camera.show(home)
+                    }
+                case .camera:
+                    // A default camera home can draw immediately, but an incoming file or
+                    // configuration still gets first refusal before the sensor is requested.
+                    FilmCameraView(onReturn: { camera.show(.tools) },
+                                   confirmLaunch: camera.awaitingLaunchURL ? { camera.confirmCameraHome() } : nil)
+                case .tools:
+                    tools
                 }
-            case .camera:
-                // Draw the finder controls immediately. Give a cold-open URL
-                // first refusal before requesting the sensor or its permission.
-                FilmCameraView(onReturn: { startPage = .tools }, confirmLaunch: workspaces.awaitingLaunchURL ? {
-                    guard startPage == .camera else { return false }
-                    workspaces.awaitingLaunchURL = false
-                    return true
-                } : nil)
-            case .tools:
-                tools
             }
         }
-        .onChange(of: startPage != .camera && scenePhase == .active, initial: true) { _, active in
+        .task(id: scenePhase) {
+            guard scenePhase == .active, camera.awaitingLaunchURL, camera.startPage != .camera else { return }
+            await Task.yield()
+            guard !Task.isCancelled, camera.awaitingLaunchURL else { return }
+            camera.finishLaunch()
+        }
+        .onChange(of: !camera.awaitingLaunchURL && camera.startPage != .camera && scenePhase == .active,
+                  initial: true) { _, active in
             // Camera home waits for a picture. Other routes, including
             // incoming links, refresh after the window becomes active.
             if active { _ = FFFilmShortcuts.launchRefresh }
         }
-        .fullScreenCover(isPresented: $showsFilmCamera, onDismiss: {
-            if configurationFromCamera { presentsConfiguration = true }
+        .fullScreenCover(isPresented: $route.showsFilmCamera, onDismiss: {
+            if configurationFromCamera && camera.request == nil { presentsConfiguration = true }
         }) {
             FilmCameraView()
                 .preferredColorScheme(.dark)
@@ -258,7 +281,7 @@ struct ContentView: View {
         // "Shoot" presents a cover and preserves the current tool. Coming
         // from camera home creates these tabs for the first time on Calculate.
         TabView(selection: Binding(get: { selectedTab }, set: { target in
-            if target == .shoot { showsFilmCamera = true }
+            if target == .shoot { camera.showsFilmCamera = true }
             else { selectedTab = target }
         })) {
             Tab("nav.calculate", systemImage: "plus.forwardslash.minus", value: MobileTab.rate) {
@@ -362,6 +385,9 @@ private struct CalculatorWorkbench: View {
         }) {
             SummarySheet(store: store)
         }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: showsSummary) { showsSummary = false }
+        #endif
     }
 
     /// The scrolling RATE/SHUTTER workbench; kept separate from the full-bleed film editor.
@@ -480,6 +506,7 @@ private struct HeaderView: View {
                     }
             }
         }
+        .cameraLaunchBarrier(while: showsAlbum) { showsAlbum = false }
         .onDisappear {
             copyResetTask?.cancel()
             copied = false
@@ -1511,6 +1538,9 @@ private struct SummarySheet: View {
             }
         }
         .sheet(isPresented: $createsDay) { SummaryEditSheet(summary: store.summary, entry: nil) }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: createsDay || dayToClear != nil || projectName != store.summary.activeDay.project)
+        #endif
         .onAppear { store.summary.refreshIfNeeded() }
         .onDisappear { copyResetTask?.cancel() }
         .sensoryFeedback(.success, trigger: copied) { _, newValue in newValue }
@@ -1581,6 +1611,9 @@ private struct SummaryEntryRow: View {
             }
         }
         .sheet(isPresented: $editing) { SummaryEditSheet(summary: store.summary, entry: item.entry) }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: editing)
+        #endif
         .padding(.vertical, 6)
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
@@ -1766,6 +1799,13 @@ private struct ShutterView: View {
             case .save(let record): ShutterSaveView(store: store, snapshot: record)
             }
         }
+        #if os(iOS)
+        .cameraLaunchBarrier(while: confirmsRateImport) { confirmsRateImport = false }
+        .cameraLaunchBarrier(while: workspaceSheet != nil) {
+            // Rig labels and saved setups have drafts. Only the library can close automatically.
+            if case .library = workspaceSheet { workspaceSheet = nil }
+        }
+        #endif
         .task(id: copyRevision) {
             guard showsCopyConfirmation else { return }
             do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
@@ -2413,8 +2453,14 @@ private struct ShutterView: View {
 
 #Preview("Regular Workbench") {
     ContentView().frame(width: 940, height: 760)
+        #if os(iOS)
+        .environmentObject(CameraLaunchScene())
+        #endif
 }
 
 #Preview("Compact iPhone") {
     ContentView().frame(width: 393, height: 852)
+        #if os(iOS)
+        .environmentObject(CameraLaunchScene())
+        #endif
 }

@@ -1,12 +1,13 @@
 #if DEBUG && os(iOS) && targetEnvironment(simulator)
 import CoreImage
+import UIKit
 import XCTest
 
 /// Only the camera sensor and system album are replaced by the simulator fixture.
 @MainActor
 final class FilmCameraUITests: XCTestCase {
     private func launch(denied: Bool = false, save: String? = nil, arguments: [String] = [],
-                        language: String = "en") -> XCUIApplication {
+                        language: String = "en", opening url: URL? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         // Override the language only for this process, without deleting the
@@ -17,7 +18,7 @@ final class FilmCameraUITests: XCTestCase {
         app.launchEnvironment["FFFILM_CAMERA_FIXTURE"] = UUID().uuidString
         if denied { app.launchEnvironment["FFFILM_CAMERA_DENIED"] = "1" }
         app.launchEnvironment["FFFILM_CAMERA_SAVE"] = save
-        app.launch()
+        if let url { app.open(url) } else { app.launch() }
         return app
     }
 
@@ -36,12 +37,18 @@ final class FilmCameraUITests: XCTestCase {
         return item
     }
 
-    private func ready(_ app: XCUIApplication) {
+    private func ready(_ app: XCUIApplication, asRoot: Bool = false) {
         let shutter = button("camera-shutter", app)
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true AND hittable == true"), object: shutter)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 12), .completed, app.debugDescription)
         XCTAssertFalse(app.staticTexts["camera-error"].exists)
-        XCTAssertFalse(app.tabBars.firstMatch.isHittable)
+        if asRoot {
+            // A cover leaves a hidden tab bar in the hierarchy. A cold external open must
+            // go straight to the finder without mounting a tool underneath it.
+            XCTAssertFalse(app.tabBars.firstMatch.exists)
+        } else {
+            XCTAssertFalse(app.tabBars.firstMatch.isHittable)
+        }
     }
 
     private func element(_ name: String, _ app: XCUIApplication) -> XCUIElement {
@@ -114,6 +121,81 @@ final class FilmCameraUITests: XCTestCase {
         capture.name = name
         capture.lifetime = .keepAlways
         add(capture)
+    }
+
+    func testCameraLinkReusesFinderAndReturnsToTheOriginalTool() throws {
+        let link = try XCTUnwrap(URL(string: "fffilm://camera"))
+        let app = launch(arguments: ["-fffilm.camera.home", "tools"], opening: link)
+        ready(app, asRoot: true)
+        record("Camera deep link at launch", app)
+        button("camera-back", app).tap()
+        let shutter = app.tabBars.buttons["Shutter"].firstMatch
+        XCTAssertTrue(shutter.waitForExistence(timeout: 5))
+        shutter.tap()
+
+        // An external open must dismiss a browsing sheet and preserve the mounted tab.
+        button("tools-album", app).tap()
+        _ = button("camera-sheet-done", app)
+        XCUIDevice.shared.system.open(link)
+        ready(app)
+        let mode = button("camera-mode", app)
+        mode.tap()
+        wait(mode, "value == 'Pro'")
+        control("camera-settings", app).tap()
+        let done = button("camera-sheet-done", app)
+        XCUIDevice.shared.system.open(link)
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        ready(app)
+        XCTAssertFalse(app.buttons["camera-tray-close"].exists)
+        wait(mode, "value == 'Pro'")
+        XCTAssertEqual(app.buttons.matching(identifier: "camera-shutter").count, 1)
+        button("camera-back", app).tap()
+        XCTAssertTrue(shutter.waitForExistence(timeout: 5) && shutter.isSelected)
+
+        // A rig editor owns an unsaved note. The launch waits for an explicit decision.
+        button("shutter-rig-configure", app).tap()
+        let draft = element("shutter-rig-camera", app)
+        XCTAssertTrue(draft.waitForExistence(timeout: 5))
+        draft.tap()
+        draft.typeText("Route test")
+        XCUIDevice.shared.system.open(link)
+        XCTAssertTrue((draft.value as? String)?.contains("Route test") == true)
+        app.buttons["Cancel"].firstMatch.tap()
+        ready(app)
+        button("camera-back", app).tap()
+        XCTAssertTrue(shutter.waitForExistence(timeout: 5) && shutter.isSelected)
+    }
+
+    func testCameraLinkLeavesFirstLaunchChoiceAndRespectsSceneSelection() throws {
+        let link = try XCTUnwrap(URL(string: "fffilm://camera"))
+        let app = launch(opening: link)
+        ready(app, asRoot: true)
+        app.terminate()
+        app.launch()
+        button("camera-home-camera", app).tap()
+        ready(app)
+        app.terminate()
+        app.open(link)
+        ready(app, asRoot: true)
+        let mode = button("camera-mode", app)
+        mode.tap()
+        wait(mode, "value == 'Pro'")
+
+        let configuration = try XCTUnwrap(URL(string: "fffilm://configuration?camera=alexa35&mode=open-gate&resolution=a35-open&codec=arriraw&project=24&sensor=24&sensorOverdrive=false&media=1tb&hours=1"))
+        XCUIDevice.shared.system.open(configuration)
+        let apply = app.alerts.buttons.matching(NSPredicate(format: "identifier == 'handoff-apply' OR label == 'Apply'")).firstMatch
+        XCTAssertTrue(apply.waitForExistence(timeout: 8), app.debugDescription)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // Configuration opens a second tools scene. A camera link must prefer the existing Pro finder.
+            apply.tap()
+            XCTAssertTrue(element("plan-capacity-output", app).waitForExistence(timeout: 6))
+        }
+        XCUIDevice.shared.system.open(link)
+        ready(app)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertEqual(app.buttons.matching(identifier: "camera-shutter").count, 1)
+        if UIDevice.current.userInterfaceIdiom == .pad { wait(mode, "value == 'Pro'") }
+        record("Camera after configuration handoff", app)
     }
 
     func testFirstLaunchCaptureSettingsAndReturnToPreviousTool() {

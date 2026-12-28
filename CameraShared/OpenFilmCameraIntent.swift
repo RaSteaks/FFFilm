@@ -22,7 +22,13 @@ struct OpenFilmCameraIntent: OpenIntent {
     @MainActor
     #endif
     func perform() async throws -> some IntentResult {
-        .result()
+        #if !FFFILM_WIDGET_EXTENSION
+        // iOS 26 has already delivered the intent to the selected scene before perform().
+        if #unavailable(iOS 26) {
+            CameraIntentHandoff.shared.deliver(target)
+        }
+        #endif
+        return .result()
     }
 }
 

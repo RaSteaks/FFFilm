@@ -6,6 +6,14 @@
 - UI 测试保留控件接线和完整用户流程；数值组合留在单元测试，语言切换集中验证。避免重复启动、按语言重复业务流程、无基准性能测试，以及测试辅助工具自身的平凡检查。
 - 测试职责与运行说明见 README 的“构建、运行与测试”。保留图像精度、导出防覆盖/取消恢复、持久化与窗口隔离等关键覆盖；大 TIFF 压力测试继续按需启用。
 
+## iPhone 胶片相机快捷入口（2026-12-29）
+
+- 决策：主屏幕小号和锁屏圆形、矩形、单行小组件都用 `fffilm://camera`，点击时读取当前胶卷。控制和快捷指令共用 `OpenFilmCameraIntent`，默认「当前胶卷」，也可直接指定 13 种胶卷之一。指定后和手动换卷一样保留，打开时不按快门、不改首页。需要时由系统解锁，暂不提供免解锁拍摄及机身「相机控制」按钮启动。
+- 工程：`FFFilmWidgets` 只在 iOS 依赖并嵌入，`CameraShared` 由两个 target 编译。Xcode 26.3 提取快捷指令时会漏掉结果构建器里单独用 `#if` 包围的那一项，所以在 `RecordingIntents.swift` 按平台声明完整列表，两个 `AppShortcuts.xcstrings` 也按平台过滤。改动后要看产物的 `Metadata.appintents`，核对 iOS 三个快捷指令、macOS 两个和中英文短语。
+- 路由：每个窗口的 `CameraLaunchScene` 持有自己的 `CameraLaunchRouter`。冷启动时 SwiftUI 的 `onOpenURL` 有时晚于首次激活，工具首页会提前挂载。窗口连接时先从 `urlContexts` 选根页面，实际链接仍由 SwiftUI 处理。iOS 26 由 `onAppIntentExecution` 接收，`perform()` 不重复投递。iOS 18 用 `CameraIntentHandoff` 选择一个活动窗口，没有可用窗口时只保留最后一次请求。相机链接冷启动以取景器为根。热启动用无动画事务覆盖原标签，普通面板收起，未保存的编辑或恢复确认先由用户处理。文件和录制配置仍可否决默认相机启动并清掉旧请求。再次打开已显示的相机复用会话，`shooting` 或 `reserving` 结束后才应用最后一次指定胶卷，「当前胶卷」取消待换卷。
+- 共享：`CameraWidgetPublisher` 只在日志恢复成功、换胶卷、切换项目或 `CameraDelivery.accept()` 成功后取当前项目计数，暂存重试也走同一入口。按胶卷和位置去重，后台串行原子写入 App Group 的 `camera-widget-v1.json`。刷新合并 500 毫秒，退到后台及时发出，只有胶卷变化才刷新控制。没有有效快照时只显示静态入口。两个 iOS App ID 都需要 `group.com.rasteaks.FFFilm`，无授权可设 `FFFILM_CAMERA_APP_GROUP=NO` 构建。单元测试注入临时目录，测试计划及相机 fixture 禁用真实容器写入。
+- 验证：iPhone 17 Pro 模拟器的 `FilmCameraTests` 57 项通过，默认关闭的全分辨率 DNG 压力项跳过。相机链接的两条 UI 流程在 iPhone 17 Pro 和 iPad Pro 13 英寸（M5）上通过，覆盖三种首页、相册和设置、机位草稿、配置交接及 iPad 回到原 Pro 取景器。iPhone 另验证配置冷启动、外部图片和权限拒绝。macOS 只构建，检查了桌面包不含相机扩展和相机动作。iOS 18 没有对应运行时，单窗口交接逻辑在 iOS 26 模拟器上单测。真机签名及跨进程刷新、Siri、聚焦搜索、控制中心、锁屏、操作按钮和实际相机首帧仍需设备验证。小组件视觉由前端合并后另验。
+
 ## iPhone 横拿相机：布局不动，只转图标（2026-12-27）
 
 - 决策（用户确认）：iPhone 相机改为系统相机的方式。原来整个界面跟着转，横屏用另一套侧栏布局，侧栏很空，转动时也卡顿。现在相机出现时用 `CameraOrientationLock` 把界面锁成竖屏（`CameraOrientationDelegate` 提供 `supportedInterfaceOrientationsFor`，相机消失时放开），iPad 仍按原来的方式整页转。

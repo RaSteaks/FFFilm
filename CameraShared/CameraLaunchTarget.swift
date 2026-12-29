@@ -13,22 +13,23 @@ nonisolated enum CameraLaunchTarget: String, AppEnum {
         name: LocalizedStringResource("intent.camera.stock", table: "CameraIntents")
     )
 
-    // App Intents extracts these literal display names at build time.
+    // App Intents extracts these literal display names at build time. Product names are never
+    // translated; the shared table keeps them out of each target's Localizable catalog.
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
         .current: DisplayRepresentation(title: LocalizedStringResource("intent.camera.current", table: "CameraIntents")),
-        .gold200: "GOLD 200",
-        .ultramax400: "ULTRAMAX 400",
-        .e100: "EKTACHROME E100",
-        .portra400: "PORTRA 400",
-        .ektar100: "EKTAR 100",
-        .triX400: "TRI-X 400",
-        .c200: "C200",
-        .fuji400: "FUJIFILM 400",
-        .xtra400: "SUPERIA X-TRA 400",
-        .provia100f: "PROVIA 100F",
-        .cine50d: "CineStill 50D",
-        .cine400d: "CineStill 400D",
-        .cine800t: "CineStill 800T",
+        .gold200: DisplayRepresentation(title: LocalizedStringResource("GOLD 200", table: "CameraIntents")),
+        .ultramax400: DisplayRepresentation(title: LocalizedStringResource("ULTRAMAX 400", table: "CameraIntents")),
+        .e100: DisplayRepresentation(title: LocalizedStringResource("EKTACHROME E100", table: "CameraIntents")),
+        .portra400: DisplayRepresentation(title: LocalizedStringResource("PORTRA 400", table: "CameraIntents")),
+        .ektar100: DisplayRepresentation(title: LocalizedStringResource("EKTAR 100", table: "CameraIntents")),
+        .triX400: DisplayRepresentation(title: LocalizedStringResource("TRI-X 400", table: "CameraIntents")),
+        .c200: DisplayRepresentation(title: LocalizedStringResource("C200", table: "CameraIntents")),
+        .fuji400: DisplayRepresentation(title: LocalizedStringResource("FUJIFILM 400", table: "CameraIntents")),
+        .xtra400: DisplayRepresentation(title: LocalizedStringResource("SUPERIA X-TRA 400", table: "CameraIntents")),
+        .provia100f: DisplayRepresentation(title: LocalizedStringResource("PROVIA 100F", table: "CameraIntents")),
+        .cine50d: DisplayRepresentation(title: LocalizedStringResource("CineStill 50D", table: "CameraIntents")),
+        .cine400d: DisplayRepresentation(title: LocalizedStringResource("CineStill 400D", table: "CameraIntents")),
+        .cine800t: DisplayRepresentation(title: LocalizedStringResource("CineStill 800T", table: "CameraIntents")),
     ]
 }
 #endif

@@ -17,8 +17,8 @@ struct CameraControlValue: Sendable {
 
 struct CameraControlProvider: AppIntentControlValueProvider {
     func previewValue(configuration: CameraControlConfigurationIntent) -> CameraControlValue {
-        CameraControlValue(target: configuration.target,
-                           displayStock: configuration.target.stock ?? CameraWidgetSnapshot.gallery.stock)
+        // The gallery shows what the control will do: Current Film follows the app, not a sample stock.
+        CameraControlValue(target: configuration.target, displayStock: configuration.target.stock)
     }
 
     func currentValue(configuration: CameraControlConfigurationIntent) async throws -> CameraControlValue {

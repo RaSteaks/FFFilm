@@ -1,6 +1,45 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "C200" : {
+      "shouldTranslate" : false
+    },
+    "CineStill 400D" : {
+      "shouldTranslate" : false
+    },
+    "CineStill 50D" : {
+      "shouldTranslate" : false
+    },
+    "CineStill 800T" : {
+      "shouldTranslate" : false
+    },
+    "EKTACHROME E100" : {
+      "shouldTranslate" : false
+    },
+    "EKTAR 100" : {
+      "shouldTranslate" : false
+    },
+    "FUJIFILM 400" : {
+      "shouldTranslate" : false
+    },
+    "GOLD 200" : {
+      "shouldTranslate" : false
+    },
+    "PORTRA 400" : {
+      "shouldTranslate" : false
+    },
+    "PROVIA 100F" : {
+      "shouldTranslate" : false
+    },
+    "SUPERIA X-TRA 400" : {
+      "shouldTranslate" : false
+    },
+    "TRI-X 400" : {
+      "shouldTranslate" : false
+    },
+    "ULTRAMAX 400" : {
+      "shouldTranslate" : false
+    },
     "intent.camera.configure" : {
       "localizations" : {
         "en" : {

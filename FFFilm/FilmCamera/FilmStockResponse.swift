@@ -6,9 +6,10 @@ import CoreImage
 /// always skip the display transfer function, including during replay.
 nonisolated struct FilmCube: Sendable {
     enum Output { case linear, encodedPrint }
+    typealias InputDomain = (minimum: CIVector, inverseSpan: CIVector)
     static let dimension = 49
     private enum Storage {
-        case texture(CIImage, CIKernel)
+        case texture(CIImage, CIKernel, inputDomain: InputDomain? = nil)
         case archived(high: Data, low: Data?)
     }
     private let storage: Storage
@@ -18,6 +19,18 @@ nonisolated struct FilmCube: Sendable {
         return light <= 0.0031308 ? 12.92 * light : 1.055 * pow(light, 1 / 2.4) - 0.055
     }
     private static let encoded16 = displayCurve.map { UInt16(clamping: Int(($0 * 65535).rounded())) }
+
+    /// V4 print light and imported LUTs retain signed half-float nodes.
+    /// Bind the optional look's domain once alongside its texture. The view
+    /// kernel has its own address shaper for highlights and shadows.
+    init(rgbaHalf: Data, side: Int, kernel: CIKernel? = nil, inputDomain: InputDomain? = nil) throws {
+        let image = CIImage(bitmapData: rgbaHalf, bytesPerRow: side * 8, size: CGSize(width: side, height: side * side),
+                            format: .RGBAh, colorSpace: nil)
+        // LUT kernels with explicit domains interpolate all eight nodes. Other
+        // cubes, including archived filters, rely on bilinear texture reads.
+        let table = inputDomain == nil ? image : image.samplingNearest()
+        storage = .texture(table, try kernel ?? FilmKernels.shared.get().lookup, inputDomain: inputDomain)
+    }
 
     init(rgb16: Data, output: Output, process: PhotoRecipe.Process, side: Int = FilmCube.dimension) throws {
         let vertexCount = side * side * side
@@ -100,12 +113,18 @@ nonisolated struct FilmCube: Sendable {
 
     func apply(_ image: CIImage) throws -> CIImage {
         switch storage {
-        case .texture(let table, let kernel):
+        case .texture(let table, let kernel, let inputDomain):
             // A crop needs only the corresponding input pixels, but its
             // colours can address any slice of the (small) lookup texture.
             let extent = table.extent
+            let arguments: [Any]
+            if let inputDomain {
+                arguments = [image, table, inputDomain.minimum, inputDomain.inverseSpan]
+            } else {
+                arguments = [image, table]
+            }
             guard let result = kernel.apply(extent: image.extent, roiCallback: { i, rect in i == 0 ? rect : extent },
-                                            arguments: [image, table]) else { throw CameraPhotoError.processing }
+                                            arguments: arguments) else { throw CameraPhotoError.processing }
             return result
         case .archived(let high, .none):
             return image.applyingFilter("CIColorCube", parameters: ["inputCubeDimension": Self.dimension, "inputCubeData": high])
@@ -142,6 +161,7 @@ nonisolated final class FilmStockResponse: Sendable {
         case combined(grain: Data)
         case negative(FilmNegativeResponse)
         case density(Transform)
+        case spectral(FilmLayers)
     }
 
     private struct DensityLibrary: Decodable {
@@ -184,8 +204,8 @@ nonisolated final class FilmStockResponse: Sendable {
         return library
     }()
 
-    // Units are 49³ RGBAf planes (~1.8 MiB). Both v3 RGBA16 textures
-    // together fit in one unit. A v2 GOLD response still occupies four.
+    // Units are 49³ RGBAf planes (~1.8 MiB). V4 adds two illumination
+    // atlases to the exposure and paper textures. V2 GOLD occupies four.
     private static let recent: NSCache<NSString, FilmStockResponse> = {
         let cache = NSCache<NSString, FilmStockResponse>()
         cache.countLimit = 3
@@ -202,19 +222,32 @@ nonisolated final class FilmStockResponse: Sendable {
 
     static func response(for recipe: PhotoRecipe) throws -> FilmStockResponse {
         let stock = recipe.stock
-        let cacheKey = "\(stock.rawValue).\(recipe.process.rawValue)" as NSString
+        let key = "\(stock.rawValue).\(recipe.process.rawValue).\(recipe.usesDataSheet)"
+        let cacheKey = (key + (recipe.observerID?.uuidString ?? "")) as NSString
         if let response = recent.object(forKey: cacheKey) { return response }
         guard let lock = expansionLocks[stock] else { throw CameraPhotoError.processing }
         return try lock.withLock {
             if let response = recent.object(forKey: cacheKey) { return response }
             let response = try FilmStockResponse(recipe)
-            let cost = recipe.process == .layered ? (recipe.hasLayerExposure ? 4 : 2) : 1
+            let cost: Int = switch recipe.process {
+            case .layered: recipe.hasLegacyGoldLayers ? 4 : 2
+            case .spectral: 2
+            case .original, .densityGrain: 1
+            }
             recent.setObject(response, forKey: cacheKey, cost: cost)
             return response
         }
     }
 
     private init(_ recipe: PhotoRecipe) throws {
+        if recipe.process == .spectral {
+            let profile = try FilmLayers.load(stock: recipe.stock, registered: recipe.usesDataSheet,
+                                              observer: recipe.observerID)
+            development = .spectral(profile.film)
+            printTransform = profile.print
+            deviation = profile.deviation
+            return
+        }
         let key = recipe.stock.rawValue
         let curveBytes = 4096 * 3 * MemoryLayout<Float>.size
         if recipe.process == .densityGrain {
@@ -222,7 +255,7 @@ nonisolated final class FilmStockResponse: Sendable {
                 throw CameraPhotoError.processing
             }
             deviation = sigma
-            if !recipe.hasLayerExposure {
+            if !recipe.hasLegacyGoldLayers {
                 guard let pair = library.stocks[key] else { throw CameraPhotoError.processing }
                 if recipe.stock == .triX400 {
                     guard pair.develop.count == curveBytes, pair.print.count == curveBytes else {
@@ -240,7 +273,7 @@ nonisolated final class FilmStockResponse: Sendable {
         } else {
             deviation = nil
         }
-        if recipe.hasLayerExposure {
+        if recipe.hasLegacyGoldLayers {
             let profile = try FilmNegativeResponse.gold200(process: recipe.process)
             development = .negative(profile.negative)
             printTransform = .cube(profile.paper)
@@ -254,8 +287,15 @@ nonisolated final class FilmStockResponse: Sendable {
         printTransform = .cube(try FilmCube(rgb16: rgb, output: .encodedPrint, process: recipe.process))
     }
 
-    /// New prints and transparencies consume developed density. Only an
-    /// archived combined table takes Apple Log coordinates directly.
+    /// Only V4 stores uncompressed print/scan light. Historical tables
+    /// interpolate in display code and need the matching inverse transfer.
+    func linearPrint(_ input: CIImage, contextSpace: CGColorSpace) throws -> CIImage {
+        let result = try printTransform.apply(input, contextSpace: contextSpace)
+        if case .spectral = development { return result }
+        return result.applyingFilter("CISRGBToneCurveToLinear")
+    }
+
+    /// V1/V2 overlays and archived reference checks use the original codes.
     func encodedPrint(_ input: CIImage, contextSpace: CGColorSpace = CameraColor.working) throws -> CIImage {
         try printTransform.apply(input, contextSpace: contextSpace)
     }

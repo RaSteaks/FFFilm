@@ -6,12 +6,24 @@ import UIKit
 /// Full-resolution photos use narrow edge bitmaps and a lazy surround. Only
 /// the viewfinder needs a separate, resolution-limited transparent overlay.
 nonisolated final class FilmBorder {
+    struct LUTMark: Equatable, Sendable {
+        let name: String
+        let roll: Int
+
+        init?(_ lut: CameraLUT?, position: RollPosition) {
+            guard let lut else { return nil }
+            name = lut.name
+            roll = position.roll
+        }
+    }
+
     struct Preview: Equatable, Sendable {
         let stock: FilmStock
         let frame: Int
         let aspect: PhotoAspect
         let portrait: Bool
         let position: FilmEdgePosition
+        var lut: LUTMark?
 
         /// A static overlay lets the live Metal view keep its identity and aspect
         /// through a transition. Never read back the camera image for animation.
@@ -24,7 +36,7 @@ nonisolated final class FilmBorder {
                 let opening = CGRect(x: 0, y: 0, width: (aperture.width * scale).rounded(),
                                      height: (aperture.height * scale).rounded())
                 let edges = try FilmBorder().adding(to: CIImage.clear.cropped(to: opening), stock: stock,
-                                                    frame: frame, portrait: portrait, edgePosition: position)
+                                                    frame: frame, portrait: portrait, edgePosition: position, lut: lut)
                 try Task.checkCancellation()
                 guard let image = FilmBorder.context.createCGImage(edges, from: edges.extent, format: .RGBA8,
                                                                    colorSpace: CameraColor.display) else {
@@ -42,6 +54,7 @@ nonisolated final class FilmBorder {
         let edges: FilmEdgeWidth
         let width: Int
         let height: Int
+        let lut: LUTMark?
 
         /// Pixels per millimetre of film. A slim rail shows the film smaller than the picture.
         var unit: CGFloat { CGFloat(height) / FilmEdgeWidth.full.rail }
@@ -71,7 +84,7 @@ nonisolated final class FilmBorder {
 
     func adding(to photo: CIImage, stock: FilmStock, frame: Int, portrait: Bool,
                 edgePosition: FilmEdgePosition = .automatic, edgeWidth: FilmEdgeWidth = .slim,
-                process: PhotoRecipe.Process = .densityGrain) throws -> CIImage {
+                process: PhotoRecipe.Process = .spectral, lut: LUTMark? = nil) throws -> CIImage {
         // Compose in strip coordinates, then undo the turn without rotating
         // the subject or mirroring the writing along with a selfie.
         let onSides = edgePosition.onSides(portrait: portrait)
@@ -83,14 +96,14 @@ nonisolated final class FilmBorder {
         let width = size.width + 2 * side
         let height = size.height + 2 * rail
         let layout = Layout(stock: stock, process: process, frame: frame, edges: edgeWidth,
-                            width: Int(width), height: Int(rail))
+                            width: Int(width), height: Int(rail), lut: lut)
         let strip = CGRect(x: 0, y: 0, width: width, height: height)
         // Two short sides can round to the same rail height. Include the
         // actual gate size so the end strips always span the entire opening.
         if cached?.layout != layout || cached?.size != size {
             cached = nil
-            let style = FilmEdgeStyle.style(for: stock)
-            let base = CIImage(color: CIColor(cgColor: style.base))
+            let style = lut == nil ? FilmEdgeStyle.style(for: stock) : nil
+            let base = CIImage(color: CIColor(cgColor: style?.base ?? Self.graphite))
             // Only the physical cut and perforations are mirror images.
             // Release the full-width ink and blur intermediates of each rail
             // before building the next. The cached result contains no subject.
@@ -101,7 +114,9 @@ nonisolated final class FilmBorder {
             let bottom = try autoreleasepool {
                 try draw(layout, top: false, style: style, base: base, holes: holes)
             }
-            let end = try gap(layout, base: base, size: CGSize(width: side, height: size.height), shortSide: unit * 24)
+            let gapSize = CGSize(width: side, height: size.height)
+            let end = try lut == nil ? gap(layout, base: base, size: gapSize, shortSide: unit * 24)
+                : base.cropped(to: CGRect(origin: .zero, size: gapSize))
             // Only the narrow edges are bitmaps. The full surround remains
             // a lazy graph and never references the live picture.
             let margins = top.transformed(by: CGAffineTransform(translationX: 0, y: height - rail))
@@ -125,12 +140,15 @@ nonisolated final class FilmBorder {
     /// The bare film between two pictures, with the same grain as the edges.
     private func gap(_ layout: Layout, base: CIImage, size: CGSize, shortSide: CGFloat) throws -> CIImage {
         let extent = CGRect(origin: .zero, size: size)
-        let film = base.cropped(to: extent)
-        guard let image = try Self.context.createCGImage(grained(film, layout: layout, shortSide: shortSide), from: extent,
-                                                     format: .RGBA8, colorSpace: CameraColor.display) else {
-            throw CameraPhotoError.processing
+        let film = try grained(base.cropped(to: extent), layout: layout, shortSide: shortSide)
+        // On short, narrow strips Core Image spends most of the readback
+        // walking scanlines. Turn only the finished grain, so its coordinates
+        // and the density gradient stay fixed. Larger strips already tile well.
+        if size.height <= 4096 {
+            let across = film.oriented(.right)
+            return try Self.rasterize(across, from: across.extent, immediately: true).oriented(.left)
         }
-        return CIImage(cgImage: image)
+        return try Self.rasterize(film, from: extent, immediately: false)
     }
 
     /// The camera's gate: slightly rounded corners and an edge a little softer
@@ -165,7 +183,51 @@ nonisolated final class FilmBorder {
         return ctx
     }
 
-    private func draw(_ layout: Layout, top: Bool, style: FilmEdgeStyle, base: CIImage, holes: CIImage) throws -> CIImage {
+    // Neutral rails keep the physical gate and perforations, with no stock
+    // dye, DX barcode or grain. Core Text shapes the whole name so CJK and
+    // combining characters survive, unlike the fixed Latin film lettering.
+    private static let graphite = CGColor(colorSpace: CameraColor.display, components: [0.105, 0.105, 0.105, 1])!
+    private static let labelFont = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 100, nil)
+    private static let counterFont = CTFontCreateWithName("Menlo-Bold" as CFString, 100, nil)
+
+    private func neutralRail(_ layout: Layout, mark: LUTMark, top: Bool, holes: CIImage) throws -> CIImage {
+        let ctx = try bitmap(layout)
+        let width = layout.widthMM
+        let inset: CGFloat = 1
+        let y = top ? FilmEdgeWidth.full.rail - inset : inset
+        ctx.setFillColor(Self.graphite)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: FilmEdgeWidth.full.rail))
+        ctx.setFillColor(red: 0.88, green: 0.88, blue: 0.88, alpha: 1)
+        func label(_ string: String, font: CTFont, height: CGFloat) {
+            let attributes = [kCTFontAttributeName: font, kCTForegroundColorFromContextAttributeName: true] as CFDictionary
+            let line = CTLineCreateWithAttributedString(CFAttributedStringCreate(nil, string as CFString, attributes))
+            let bounds = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let scale = height / bounds.height
+            let stretch = min(scale, (width - 5) / bounds.width)
+            ctx.saveGState()
+            ctx.translateBy(x: inset, y: y)
+            ctx.scaleBy(x: stretch, y: scale)
+            ctx.textMatrix = .identity
+            // Align the visible ink across fonts, including CJK fallback glyphs.
+            ctx.textPosition = CGPoint(x: -bounds.minX, y: -bounds.midY)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+
+        if top {
+            label(mark.name, font: Self.labelFont, height: 1.26)
+        } else {
+            let counter = String(format: "%03d   /   %02d", mark.roll, layout.frame)
+            label(counter, font: Self.counterFont, height: 0.95)
+        }
+        guard let rail = ctx.makeImage() else { throw CameraPhotoError.processing }
+        return holes.composited(over: CIImage(cgImage: rail))
+    }
+
+    private func draw(_ layout: Layout, top: Bool, style: FilmEdgeStyle?, base: CIImage, holes: CIImage) throws -> CIImage {
+        if let mark = layout.lut { return try neutralRail(layout, mark: mark, top: top, holes: holes) }
+        guard let style else { throw CameraPhotoError.processing }
         let unit = layout.unit, width = layout.widthMM
         // The strip carries on past both ends of this frame, so its neighbours'
         // marks appear at the ends of long formats, as on uncut film.
@@ -211,10 +273,19 @@ nonisolated final class FilmBorder {
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.065)
             ]).composited(over: strip).cropped(to: extent)
         }
-        guard let baked = Self.context.createCGImage(holes.composited(over: strip), from: extent,
-                                                     format: .RGBA8, colorSpace: CameraColor.display) else {
-            throw CameraPhotoError.processing
+        // A deferred wide rail can be redrawn for several adjacent HEIF
+        // tiles. Bake each of those rails once, never the full-size picture.
+        return try Self.rasterize(holes.composited(over: strip), from: extent, immediately: layout.width > 8192)
+    }
+
+    private static func rasterize(_ image: CIImage, from extent: CGRect, immediately: Bool) throws -> CIImage {
+        if immediately, let bitmap = context.createCGImage(image, from: extent, format: .RGBA8,
+                                                           colorSpace: CameraColor.display, deferred: false) {
+            return CIImage(cgImage: bitmap)
         }
+        // Retain the original rendering path when the eager allocation fails.
+        guard let baked = context.createCGImage(image, from: extent, format: .RGBA8, colorSpace: CameraColor.display)
+        else { throw CameraPhotoError.processing }
         return CIImage(cgImage: baked)
     }
 
@@ -226,7 +297,7 @@ nonisolated final class FilmBorder {
         let offset = CGPoint(x: (layout.frame % RollPosition.length) * 211, y: 0)
         let noise: CIImage
         switch layout.process {
-        case .densityGrain:
+        case .densityGrain, .spectral:
             // Edge marks are already rendered print colours. Modulate their
             // luminance with the same physical field without a second print.
             let gate = CGRect(x: 0, y: 0, width: shortSide, height: shortSide)
@@ -263,10 +334,14 @@ nonisolated final class FilmBorder {
     }
 
     /// Holes and the slit edge: everything cut into the film after the print.
-    private func perforations(_ layout: Layout, style: FilmEdgeStyle) throws -> CIImage {
+    private func perforations(_ layout: Layout, style: FilmEdgeStyle?) throws -> CIImage {
         let ctx = try bitmap(layout)
+        let cut = style?.cut ?? CGColor(gray: 0.45, alpha: 1)
+        let rim = style?.rim ?? CGColor(gray: 0.6, alpha: 1)
+        let opening = style?.hole ?? CGColor(gray: 0.01, alpha: 1)
+        let slide = style?.isSlide == true
         if let fade = CGGradient(colorsSpace: CameraColor.display, colors: [
-            style.cut.copy(alpha: 0.75)!, style.cut.copy(alpha: 0.30)!, style.cut.copy(alpha: 0)!
+            cut.copy(alpha: 0.75)!, cut.copy(alpha: 0.30)!, cut.copy(alpha: 0)!
         ] as CFArray, locations: [0, 0.35, 1]) {
             ctx.drawLinearGradient(fade, start: .zero, end: CGPoint(x: 0, y: 0.12), options: [])
         }
@@ -276,13 +351,13 @@ nonisolated final class FilmBorder {
             let path = CGPath(roundedRect: hole, cornerWidth: 0.5, cornerHeight: 0.5, transform: nil)
             func wall(_ alpha: CGFloat) {
                 ctx.addPath(path)
-                ctx.setStrokeColor(style.rim.copy(alpha: alpha)!)
-                ctx.setLineWidth(style.isSlide ? 0.05 : 0.07)
+                ctx.setStrokeColor(rim.copy(alpha: alpha)!)
+                ctx.setLineWidth(slide ? 0.05 : 0.07)
                 ctx.strokePath()
             }
-            if style.isSlide {
+            if slide {
                 ctx.addPath(path)
-                ctx.setFillColor(style.hole)
+                ctx.setFillColor(opening)
                 ctx.fillPath()
                 wall(0.8)
                 continue
@@ -297,7 +372,7 @@ nonisolated final class FilmBorder {
                 ctx.restoreGState()
             }
             ctx.addPath(path)
-            ctx.setFillColor(style.hole)
+            ctx.setFillColor(opening)
             ctx.fillPath()
         }
         guard let image = ctx.makeImage() else { throw CameraPhotoError.processing }

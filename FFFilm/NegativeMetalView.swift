@@ -307,10 +307,10 @@ nonisolated final class NegativeMetalRenderer: @unchecked Sendable {
 
     /// Metal device discovery and command queue creation can be expensive
     /// on a cold launch. Only the eventual MTKView belongs on the main actor.
-    @concurrent static func finder(stock: FilmStock) async -> NegativeMetalRenderer? {
+    @concurrent static func finder(stock: FilmStock?) async -> NegativeMetalRenderer? {
         let renderer = NegativeMetalRenderer(workingSpace: CameraColor.working, displaySpace: CameraColor.drawable,
                                              workingFormat: .RGBAh)
-        renderer?.prepareFinder(stock: stock)
+        if let stock { renderer?.prepareFinder(stock: stock) }
         return renderer
     }
 

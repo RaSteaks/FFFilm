@@ -5,6 +5,72 @@ import Testing
 
 @MainActor
 struct CalculatorStoreTests {
+    @Test("Typed sensor rates survive calculations, sharing and format changes without bypassing fixed tables")
+    func manualSensorRate() throws {
+        let suite = "FFFilm.SensorFPS.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = CalculatorStore(defaults: defaults)
+        let original = store.calculation
+        let rate = try #require(store.sensorFps(from: " 37.125 "))
+        store.selectSensorFps(rate)
+        #expect(store.calculation.captureFps == 37.125)
+        #expect(abs(store.calculation.dayTotalGb / original.dayTotalGb - 37.125 / 24) < 1e-9)
+        #expect(CalculatorStore(defaults: defaults).settings.sensorCadence == rate)
+        #expect(store.configuration(from: try #require(URL(string: store.configurationText))) == store.settings)
+        store.selectMedia("1tb")
+        #expect(store.settings.sensorFps == 35 && store.requestedCaptureFps == rate.fps)
+        for text in ["", "NaN", "-1", "0", "25.", "25.1234", "35.001", "12 fps"] {
+            #expect(store.sensorFps(from: text) == nil)
+        }
+        #expect(store.sensorFps(from: "12.5")?.fps == 12.5)
+        #expect(store.sensorFps(from: "12。5")?.fps == 12.5)
+        store.selectMedia("2tb")
+        #expect(store.settings.sensorCadence == rate && !store.needsCadenceReview)
+        store.selectCamera("venice2")
+        #expect(store.settings.sensorFps == 29.97)
+        #expect(store.sensorFps(from: "24")?.fps == 24 && store.sensorFps(from: "24.5") == nil)
+        store.selectCamera("a7m4")
+        #expect(store.sensorFps(from: "27") == nil)
+        store.selectCamera("mavo-edge-6k")
+        #expect(store.sensorFps(from: "0.2")?.fps == 0.2 && store.sensorFps(from: "0.199") == nil)
+        store.selectSensorFps(try #require(store.sensorFps(from: "0.5")))
+        // This camera has no remembered format. Its first preset is 23.976,
+        // but its continuous range starts at 1 fps.
+        store.selectCamera("alexa35-xtreme")
+        #expect(store.calculation.captureFps == 1 && !store.needsCadenceReview)
+        for (text, numerator) in [("23.976", 24_000), ("29.97", 30_000), ("59.94", 60_000), ("119.88", 120_000)] {
+            let fps = try #require(Double(text))
+            store.selectSensorFps(try #require(store.sensorFps(from: text)))
+            #expect(store.importShutterFrameRates().sensor == fps)
+            let link = try #require(URL(string: store.configurationText))
+            let typed = try #require(store.configuration(from: link))
+            store.selectSensorFps(fps)
+            #expect(store.importShutterFrameRates().sensor == Double(numerator) / 1_001)
+            let presetLink = try #require(URL(string: store.configurationText))
+            let preset = try #require(store.configuration(from: presetLink))
+            #expect(preset.sensorCadence.shutterFps == Double(numerator) / 1_001)
+            store.applyConfiguration(typed)
+            #expect(store.importShutterFrameRates().sensor == fps)
+        }
+        store.selectCamera("alexa35")
+        // Media is window-local and can have changed on a previous camera.
+        // Start from the card that can actually record this typed rate.
+        store.selectMedia("2tb")
+        store.selectSensorFps(try #require(store.sensorFps(from: "59.94")))
+        #expect(store.settings.sensorFps == 59.94 && !store.needsCadenceReview)
+        store.selectMedia("1tb")
+        #expect(store.settings.sensorFps == 35 && store.needsCadenceReview)
+        store.resetActiveView()
+        store.undoReset()
+        store.selectMedia("2tb")
+        #expect(store.importShutterFrameRates().sensor == 59.94)
+        let reopened = CalculatorStore(defaults: defaults)
+        #expect(reopened.importShutterFrameRates().sensor == 59.94)
+        store.selectCamera("apple-prores")
+        #expect(store.sensorFps(from: "24") == nil)
+    }
+
     @Test("Camera memory restores valid format settings without replacing the current budget")
     func cameraMemoryRestoresFormatOnly() throws {
         let suite = "FFFilm.CameraMemory.\(UUID().uuidString)"

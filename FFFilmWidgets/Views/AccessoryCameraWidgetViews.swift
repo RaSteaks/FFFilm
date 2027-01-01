@@ -74,7 +74,7 @@ struct RectangularCameraWidgetView: View {
 
     private var title: Text {
         if let snapshot {
-            Text(verbatim: snapshot.stock.name)
+            Text(verbatim: snapshot.displayName)
         } else {
             Text("widget.camera.title")
         }
@@ -91,7 +91,7 @@ struct InlineCameraWidgetView: View {
                 // The date shares the line, so a long film name gives way to the counter.
                 ViewThatFits {
                     Label {
-                        Text(verbatim: "\(snapshot.stock.name) · \(snapshot.position.frameOfRollText)")
+                        Text(verbatim: "\(snapshot.displayName) · \(snapshot.position.frameOfRollText)")
                     } icon: {
                         Image.filmViewfinder
                     }

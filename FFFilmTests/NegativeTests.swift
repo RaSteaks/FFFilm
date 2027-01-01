@@ -336,6 +336,40 @@ struct NegativeTests {
         for i in codes.indices { #expect(abs(half[i] - (full[i] + standard[i]) / 2) < 0.003) }
     }
 
+    @Test func localLampStaysRegisteredAcrossFilePreviewAndExportStripes() async throws {
+        let context = NegativePixels.context()
+        let rect = CGRect(x: 0, y: 0, width: 320, height: 768)
+        let lamp = CGRect(x: 100, y: 192, width: 20, height: 48)
+        let bright = CIColor(red: 1, green: 0.12, blue: 0.04, alpha: 1, colorSpace: NegativePixels.linear)!
+        let dark = CIColor(red: 0.05, green: 0.05, blue: 0.05, alpha: 1, colorSpace: NegativePixels.linear)!
+        let image = CIImage(color: bright).cropped(to: lamp)
+            .composited(over: CIImage(color: dark).cropped(to: rect))
+        let file = temporary()
+        defer { try? FileManager.default.removeItem(at: file) }
+        try context.writeTIFFRepresentation(of: image, to: file, format: .RGBA16, colorSpace: NegativePixels.display)
+        let renderer = NegativeRenderer()
+        let asset = try await renderer.load(file)
+        let survey = try #require(asset.lightSurvey)
+        let tier = FileFilmPreview(image: try #require(asset.preview), sceneReferred: false, survey: survey)
+        let look = CameraFilmLook.film(.e100)
+        let preview = try NegativeMetalRenderer.displayImage(.file(tier), appearance: .init(look: look), size: rect.size)
+        let global = try NegativeMetalRenderer.displayImage(.frame(tier.source), appearance: .init(look: look), size: rect.size)
+        let output = try await renderer.export(asset, content: .original, format: .png, style: .film(look, strength: 1))
+        defer { try? FileManager.default.removeItem(at: output) }
+        let exported = try #require(CIImage(contentsOf: output))
+        // The lamp is in the short final stripe. A tile-local origin,
+        // vertical flip or missing field would all select the global prior.
+        func samples(_ image: CIImage) -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: 12 * 32 * 4)
+            context.render(image, toBitmap: &pixels, rowBytes: 12 * 4, bounds: lamp.insetBy(dx: 4, dy: 8),
+                           format: .RGBA8, colorSpace: NegativePixels.display)
+            return pixels
+        }
+        let seen = samples(preview)
+        #expect(zip(seen, samples(global)).contains { abs(Int($0) - Int($1)) > 3 })
+        #expect(zip(seen, samples(exported)).allSatisfy { abs(Int($0) - Int($1)) <= 3 })
+    }
+
     @Test(arguments: [FilmStock.cine800t, .gold200])
     func styledStripesMatchWholeFrameAtHalationBoundaries(stock: FilmStock) async throws {
         let ctx = NegativePixels.context()

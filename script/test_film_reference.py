@@ -7,11 +7,123 @@ import unittest
 import numpy as np
 import OpenImageIO as oiio
 
+from film_spectra import OBSERVER, SOURCES, WHITE, camera_observer, candidates, moments, observer
+from film_lighting import emitters, estimate, lamp_families
+from film_sensitometry import CHARACTERISTIC, fuji400_material, measured_curves
+from generate_camera_stocks import PROFILES, parameters
 from gold200_negative import project_status_m
 from measure_film_scans import exposure_offsets, measure
 
 
 class FilmReferenceTests(unittest.TestCase):
+    def test_sensor_conditioning_preserves_white_and_requires_measured_support(self):
+        # A deliberately non-CIE sensor. The actual lens response and RGB →
+        # XYZ transforms are inputs, never inferred from the model name.
+        nm = np.arange(380, 781, 5)
+        spec = dict(nm=nm, sensitivity=np.exp(-0.5 * ((nm[:, None] - [610, 535, 450]) / 40)**2),
+                    xyzAD65=[np.diag(WHITE), np.diag(WHITE)])
+        sensor = camera_observer(spec)
+        for name in ('A', 'D65', 'FL11', 'LED-RGB1'):
+            spd, cie = observer(name)
+            matrix = sensor(spd)
+            np.testing.assert_allclose(matrix.sum(0), WHITE, atol=1e-7)
+            self.assertGreater(np.max(abs(matrix - cie)), 0.001)
+        for invalid in (dict(nm=nm[:-1]), dict(sensitivity=np.ones((81, 3))),
+                        dict(xyzAD65=[np.eye(3), np.zeros((3, 3))])):
+            with self.assertRaises(ValueError):
+                camera_observer(spec | invalid)
+
+    def test_negative_characteristics_and_dye_support(self):
+        for name in CHARACTERISTIC:
+            settings = parameters(*PROFILES[name])
+            if name == 'fuji400':
+                fuji400_material(settings)
+            data = settings.film.data
+            curves = measured_curves(data, name)
+            self.assertTrue(np.all(np.diff(curves, axis=0) >= 0), name)
+            np.testing.assert_allclose(np.ptp(curves, axis=0), np.ptp(data.density_curves, axis=0))
+            if name == 'fuji400':
+                peaks = data.wavelengths[data.log_sensitivity.argmax(0)]
+                np.testing.assert_array_equal(peaks, [655, 555, 475])
+                lowest = data.base_density + np.minimum(0, data.channel_density) @ curves[-1]
+                self.assertGreaterEqual(np.nanmin(lowest), -1e-8)
+            if name == 'gold200':
+                # Additional E-7022 points between the generator's knots.
+                # Compare changes in Status M, not nominal CMY coefficients.
+                cmy = np.stack([np.interp([-.9, .3], data.log_exposure, c) for c in curves.T], axis=1)
+                density = cmy @ data.channel_density.T + data.base_density
+                status = project_status_m(10**-density, data.wavelengths)
+                np.testing.assert_allclose(status[1] - status[0], [.642, .674, .738], atol=.012)
+
+    def test_led_families_and_unbounded_emission_conserve_colour(self):
+        for sources in SOURCES:
+            families = list(lamp_families(sources))
+            self.assertEqual(len(families), 5)
+            white = families[0][0] @ OBSERVER
+            for family in families[2:]:
+                self.assertGreaterEqual(len(family), 2)
+                for spd in family:
+                    self.assertGreaterEqual(spd.min(), 0)
+                    np.testing.assert_allclose(spd @ OBSERVER, white, atol=1e-8)
+            self.assertGreater(np.linalg.norm(families[2][0] - families[4][0]), 0.01)
+
+        target = np.array([[0.22, 0.20, 0.12], [22., 20., 12.]])
+        accepted = 0
+        for radiance, weight in emitters(target):
+            if weight.all():
+                accepted += 1
+                self.assertGreaterEqual(radiance.min(), 0)
+                np.testing.assert_allclose(radiance @ OBSERVER, target, atol=1e-6)
+                np.testing.assert_allclose(radiance[1], radiance[0] * 100)
+        self.assertGreater(accepted, 1)
+
+    def test_ev_uncertainty_and_print_response_are_record_specific(self):
+        # Two equal centres in the green/blue records. Only red is ambiguous.
+        base = np.full((1, 1, 3), 0.1)
+        inputs = [(np.array([[r, 0.2, 0.2]]), np.ones(1), 1) for r in (0.04, 1.)]
+        metric = np.diag([1., 100., 0.01])[None, None]
+        change, second = estimate(inputs, base, metric)
+        variance = second - change**2
+        self.assertGreater(variance[0, 0, 0], 0.1)
+        np.testing.assert_allclose(variance[..., 1:], 0, atol=1e-10)
+        self.assertGreater(change[0, 0, 1], 0.35)
+        self.assertGreater(change[0, 0, 1], change[0, 0, 2])
+        self.assertGreater(change[0, 0, 2], change[0, 0, 0])
+
+        # Two equally likely gains with the same relative spread in each
+        # layer. A change of scale must multiply variance by its square.
+        samples = [(np.array([[0.05, 0.1, 0.2]]) * factor, np.ones(1), 1)
+                   for factor in (0.9, 1.1)]
+        change, second = estimate(samples, base, np.eye(3)[None, None])
+        variance = second - change**2
+        np.testing.assert_allclose(variance, (1 + change)**2 * 0.1**2, rtol=5e-4)
+        self.assertGreater(variance[0, 0, 2], 12 * variance[0, 0, 0])
+
+        missing = [(np.ones((1, 3)), np.zeros(1), 1)]
+        for moment in estimate(missing, base, metric):
+            np.testing.assert_array_equal(moment, np.zeros_like(base))
+
+    def test_metamers_obey_colour_and_energy_constraints(self):
+        # The second target cannot be produced by any bounded surface.
+        # A receptor peaked in the red can distinguish the first target's
+        # metameric alternatives even with identical D65-adapted XYZ.
+        target = np.array([[0.23, 0.19, 0.11], [2., 2., 2.]])
+        for light in ('A', 'D65', 'LED-B3'):
+            spd, view = observer(light)
+            valid = []
+            for reflectance, weight, _ in candidates(target, view):
+                self.assertTrue(np.all((reflectance >= 0) & (reflectance <= 1)))
+                self.assertEqual(weight[1], 0)
+                if weight[0] > 0:
+                    np.testing.assert_allclose(reflectance[0] @ view, target[0], atol=1e-6)
+                    valid.append(reflectance[0])
+            self.assertGreater(len(valid), 1)
+            red = np.exp(-0.5 * ((np.linspace(380, 780, len(spd)) - 635) / 12)**2)
+            self.assertGreater(np.ptp(valid @ (spd * red)), 1e-4)
+            first, second, mass = moments(target, light, red[:, None])
+            self.assertGreater(second[0, 0] * mass[0, 0], first[0, 0]**2)
+            self.assertEqual(mass[1, 0], 0)
+
     def test_transmission_precedes_log_and_missing_wavelengths_are_rejected(self):
         nm = np.arange(400, 701, 5)
         transmission = np.ones((3, len(nm)))
@@ -24,8 +136,11 @@ class FilmReferenceTests(unittest.TestCase):
         # One opaque notch at the red peak leaves most of the passband open.
         # Averaging densities instead would give more than 0.7 D.
         self.assertTrue(0.18 < result[2, 0] < 0.21)
-        with self.assertRaisesRegex(ValueError, "spectral support"):
-            project_status_m(transmission[:, :-1], nm[:-1])
+        np.testing.assert_allclose(project_status_m(transmission[:, 1:], nm[1:]), result, atol=1e-12)
+        for missing in (410, 690, 700):
+            keep = nm != missing
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "spectral support"):
+                project_status_m(transmission[:, keep], nm[keep])
 
     def test_exposure_sign_and_incomplete_records(self):
         frames = [dict(seconds=1/250, aperture=4), dict(seconds=1/125, aperture=4),

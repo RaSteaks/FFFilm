@@ -83,10 +83,16 @@ nonisolated final class NegativeAsset: @unchecked Sendable {
     let sourceName: String?
     let fileURL: URL?
     let filePixels: NegativeFilePixels?
+    #if os(iOS)
+    let lightSurvey: FileLightSurvey?
+    #endif
     init(image: CIImage, preview: CGImage? = nil, assumesSRGB: Bool = false, fileURL: URL? = nil, filePixels: NegativeFilePixels? = nil, sourceName: String? = nil) {
         self.image = image; self.preview = preview
         width = Int(image.extent.width); height = Int(image.extent.height)
         self.assumesSRGB = assumesSRGB; self.fileURL = fileURL; self.filePixels = filePixels; self.sourceName = sourceName
+        #if os(iOS)
+        lightSurvey = preview.map(FileLightSurvey.init)
+        #endif
     }
     func region(_ rect: CGRect) -> CIImage {
         filePixels?.region(rect) ?? image.cropped(to: rect)
@@ -498,17 +504,27 @@ actor NegativeRenderer {
         }
         #if os(iOS)
         let padding: CGFloat
+        let lightField: FilmLightField
         if case .sourceSignal = style {
             guard sceneReferred && format == .tiff else { throw NegativeFailure(key: "negative.error.export") }
             suffix = "signal"
             padding = 0
+            lightField = .uniform
         } else if case .film(let look, let strength) = style, let stock = look.stock, strength > 0 {
             suffix = stock.rawValue
             let frameSize = asset.image.extent.size
-            let development = stock == .gold200 ? FilmNegativeResponse.padding(frameSize: frameSize) : 0
+            // All V4 colour stocks diffuse inhibitors across strip boundaries.
+            let development = stock == .triX400 ? 0 : FilmNegativeResponse.padding(frameSize: frameSize)
             padding = FilmHalation.padding(stock: stock, frameSize: frameSize) + development
+            switch content {
+            case .original:
+                lightField = try asset.lightSurvey?.field(base: nil, monochrome: false) ?? .uniform
+            case .positive(let base, let monochrome):
+                lightField = try asset.lightSurvey?.field(base: base, monochrome: monochrome) ?? .uniform
+            }
         } else {
             padding = 0
+            lightField = .uniform
         }
         #else
         let padding: CGFloat = 0
@@ -543,7 +559,8 @@ actor NegativeRenderer {
                 #if os(iOS)
                 if case .film(let look, let strength) = style {
                     positive = try self.film.applyLook(look, to: positive, strength: strength, frameSize: asset.image.extent.size,
-                                                       quality: .finalPhoto, sceneReferred: sceneReferred)
+                                                       quality: .finalPhoto, sceneReferred: sceneReferred,
+                                                       lightField: lightField)
                 } else if sceneReferred {
                     positive = CameraColor.sdrImage(positive)
                 }

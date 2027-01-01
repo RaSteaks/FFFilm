@@ -390,7 +390,7 @@ struct NegativeCameraPerformanceTests {
         #expect(try pixel(shade, look: .neutral, monochrome: true) == raw)
     }
 
-    @Test func cameraAndWorkbenchUseTheSameAppleGamutEmulsion() throws {
+    @Test func cameraAndWorkbenchUseTheSameLinearEmulsion() throws {
         let size = CGSize(width: 480, height: 320)
         let rect = CGRect(origin: .zero, size: size)
         let input = CIImage(color: CIColor(red: 0.26, green: 0.08, blue: 0.13, alpha: 1,
@@ -576,7 +576,7 @@ struct NegativeCameraPerformanceTests {
             let recipe = PhotoRecipe(stock: stock, aspect: .classic, portrait: false, mirror: true,
                                      savePlain: false, saveOriginal: false, seed: 17, signal: .appleLog2)
             let light = try renderer.framedLight(input, recipe: recipe, longEdge: 192)
-            let image = try renderer.develop(appleLight: light, recipe: recipe, quality: .normal,
+            let image = try renderer.develop(filmLight: light, recipe: recipe, quality: .normal,
                                              frameSize: light.extent.size, clippedHighlights: false)
             let task = try NegativeMetalRenderer.encode(.finder(image, sessionID: session), appearance: .init(),
                 texture: target, context: context, command: nil, displaySpace: CameraColor.drawable)

@@ -56,3 +56,62 @@ The 4096-sample density deviations are analytical estimates using the
 model's common particle settings and the colour profiles' sublayers.
 The four proxy profiles and TRI-X approximation listed above still apply.
 GrainField.plist is a shared synthetic texture from FFFilm's own generator.
+
+FilmLayers_*.plist • V4 scene-linear exposure, development and viewing
+
+Derived by the FFFilm project from Andrea Volpato's spektrafilm revision
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc, under CC BY-SA 4.0 as above.
+script/generate_film_layers.py separates the Hanatos spectral projection
+from total light, normalises 192 × 192 responses against each stock's
+reference white, and stores CAT16 input matrices. Each colour stock uses
+its donor and receiver curves, DIR weights, density deviations and a 49³
+uncompressed linear BT.2020 print or transmission table. Reversal donors
+use the first silver image. The four colour proxies above still apply.
+TRI-X uses approximate relative sensitivity samples from Kodak F-4017
+(February 2016, p. 7, D = 1 above fog), the existing D-76 density model
+and a neutral approximation to printing.
+https://kodakprofessional.com/sites/default/files/wysiwyg/pro/resources/f4017_TriX.pdf
+
+FilmLayers_view.plist supplies a shared 65³ CAM16-UCS viewing transform
+for Display P3, sampled separately from film and paper so scan balancing
+can operate on signed, linear values before display rendering. TRI-X uses
+a 4096-point sampling of the same transform along its neutral axis.
+
+FilmLayers_*.plist • V4 conditional spectral response
+
+FFFilm added a metamer correction atlas to each stock profile, retaining
+the original V4 response for pending photos. script/film_spectra.py uses
+the CIE 1931 observer, CIE 2017 colour evaluation samples, illuminants
+from Colour 0.4.7 and the pinned spektrafilm stock sensitivities above.
+The illuminant-conditioned response moments use constrained surface
+estimates and the same silver approximation as the base profile.
+The derived lookup tables retain the CC BY-SA 4.0 licence stated above.
+
+FilmLayers_*.plist • V4 mixed illumination and direct emission
+
+script/film_lighting.py adds synthetic RGB, RGBW and multi-primary
+illuminants, nonnegative emitter spectra, relative record moments and
+unit-Y lamp responses for all 13 profiles. Linear second moments preserve
+the spread of the candidates relative to each bounded layer gain.
+Offline estimation uses the
+existing CIE data, film sensitivities, DIR, print and viewing tables.
+No phone-specific spectral measurements enter these profiles. Both
+earlier V4 response tables remain available for replay. The derived
+data retain the CC BY-SA 4.0 licence stated above.
+
+FilmLayers_*.plist • manufacturer registration 1
+
+Derived by the FFFilm project from Andrea Volpato's spektrafilm revision
+3bb2c2d2801ff68b92019cf1dbcbb133d60832bc under CC BY-SA 4.0. The original
+profile fields remain available to earlier V4 recipes. New registrations
+use relative Status M characteristic data from Kodak E-7022, E-4050 and
+Fujifilm 163AR0131A, AF3-0249E and AF3-0217E. Recomputed donor/receiver
+curves and lighting moments. Measured strip changes do not establish new
+interlayer inhibition constants.
+
+FUJIFILM 400 also uses the 2024 bulletin's spectral sensitivity, base and
+one composite neutral density. Weak tails, dye separation, DIR and grain
+retain ULTRAMAX priors. The three CN-16 stocks use net density above
+the chart floor and new Crystal Archive Type II printer filters calibrated
+on a neutral patch. See script/film_sensitometry.py, the V4 generator and
+docs/film-camera.md for source links, numerical conventions and limitations.

@@ -4,19 +4,37 @@ import Foundation
 
 nonisolated struct FilmKernels: Sendable {
     static let shared = Result { try FilmKernels() }
-    let lookup, pattern: CIKernel
-    let develop, matchExposure: CIColorKernel
+    let bounceGrid, bounceX, bounceY: CIKernel
+    let reflected: CIColorKernel
+    let lookup, appleLogLook, logOutput, rgbOutput, view: CIKernel
+    let pattern, expose, adaptiveExposure, mixedExposure: CIKernel
+    let develop, matchExposure, finderSceneLight, layerLog: CIColorKernel
 
     private init() throws {
         guard let url = Bundle.main.url(forResource: "default", withExtension: "metallib") else {
             throw CameraPhotoError.processing
         }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        bounceGrid = try CIKernel(functionName: "filmBounceGrid", fromMetalLibraryData: data, outputPixelFormat: .RGBAh)
+        bounceX = try CIKernel(functionName: "filmBounceX", fromMetalLibraryData: data, outputPixelFormat: .RGBAh)
+        bounceY = try CIKernel(functionName: "filmBounceY", fromMetalLibraryData: data, outputPixelFormat: .RGBAh)
+        reflected = try CIColorKernel(functionName: "filmReflectedLight", fromMetalLibraryData: data)
         lookup = try CIKernel(functionName: "filmLookup", fromMetalLibraryData: data)
+        appleLogLook = try CIKernel(functionName: "filmAppleLogLook", fromMetalLibraryData: data)
+        logOutput = try CIKernel(functionName: "filmLogOutput", fromMetalLibraryData: data)
+        rgbOutput = try CIKernel(functionName: "filmRGBOutput", fromMetalLibraryData: data)
+        expose = try CIKernel(functionName: "filmExpose", fromMetalLibraryData: data, outputPixelFormat: .RGBAh)
+        adaptiveExposure = try CIKernel(functionName: "filmAdaptiveExposure", fromMetalLibraryData: data,
+                                       outputPixelFormat: .RGBAh)
+        mixedExposure = try CIKernel(functionName: "filmMixedExposure", fromMetalLibraryData: data,
+                                    outputPixelFormat: .RGBAh)
+        layerLog = try CIColorKernel(functionName: "filmLayerLog", fromMetalLibraryData: data)
+        view = try CIKernel(functionName: "filmView", fromMetalLibraryData: data)
         // Preserve signed grain if Core Image needs an intermediate.
         pattern = try CIKernel(functionName: "grainField", fromMetalLibraryData: data, outputPixelFormat: .RGBAh)
         develop = try CIColorKernel(functionName: "developGrain", fromMetalLibraryData: data)
         matchExposure = try CIColorKernel(functionName: "matchExposure", fromMetalLibraryData: data)
+        finderSceneLight = try CIColorKernel(functionName: "finderSceneLight", fromMetalLibraryData: data)
     }
 }
 

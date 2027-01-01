@@ -29,7 +29,7 @@ nonisolated struct CameraHistogram: Equatable, Sendable {
         var counts = [Float](repeating: 0, count: 54)
         let reference = ev + frame.previewCorrection
         for light in samples {
-            let value = reference + log2(max(light, 1e-12) / 0.18)
+            let value = reference + log2(max(frame.response.luminance(light), 1e-12) / 0.18)
             let index = Int(max(0, min(53, (value + 6) * 2)))
             counts[index] += 1
         }

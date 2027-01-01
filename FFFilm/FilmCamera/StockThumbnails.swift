@@ -16,7 +16,13 @@ actor StockThumbnails {
     private let recipe: PhotoRecipe
     private var source: CIImage
     private var prepared = false
-    private var reflections: [FilmHalation.Profile: FilmHalation] = [:]
+    // Long exposures can feed different amounts of light to the same
+    // reflection profile. Only share fields with the same effective exposure.
+    private struct ReflectionKey: Hashable {
+        let profile: FilmHalation.Profile
+        let loss: Double
+    }
+    private var reflections: [ReflectionKey: FilmHalation] = [:]
 
     init(source: CIImage, recipe: PhotoRecipe) {
         self.source = source
@@ -91,7 +97,7 @@ actor StockThumbnails {
     private func prepareSource() throws {
         guard !prepared else { return }
         let small = try renderer.framedLight(source, recipe: recipe, longEdge: 420)
-        // Freeze the signed Apple Gamut components once. Keep the numerical
+        // Freeze the signed working components once. Keep the numerical
         // working space unchanged and defer stock-specific adaptation.
         guard let pixels = Self.context.createCGImage(small, from: small.extent, format: .RGBAh,
                                                       colorSpace: CameraColor.working) else {
@@ -104,19 +110,41 @@ actor StockThumbnails {
     private func printImage(_ stock: FilmStock) throws -> CIImage {
         var selected = recipe
         selected.stock = stock
-        let profile = FilmHalation.Profile(selected)
+        // Compare each alternative against the same ungraded finder sample.
+        // The currently loaded LUT must never leak onto the stock thumbnails.
+        selected.lut = nil
+        if let exposure = recipe.filmExposure {
+            let effective = FilmReciprocity(stock: stock).effective(exposure.seconds)
+            selected.filmExposure?.reciprocityLoss = log2(exposure.seconds / effective)
+        }
         let size = source.extent.size
         let clipped = recipe.signal == .photo
-        return try renderer.develop(appleLight: source, recipe: selected, quality: .normal, frameSize: size,
+        return try renderer.develop(filmLight: source, recipe: selected, quality: .normal, frameSize: size,
                                     clippedHighlights: clipped) { [self] light in
-            // Stocks driven by Log coordinates share an Apple Gamut reflection
-            // field. Layer-specific light transport stays inside develop().
-            if let field = reflections[profile] { return field }
+            // Only a legacy Log-coordinate recipe enters this closure.
+            // V4 shares the linear input, never a different stock's layers.
+            let profile = FilmHalation.Profile(selected)
+            let key = ReflectionKey(profile: profile, loss: selected.filmExposure?.loss ?? 0)
+            if let field = reflections[key] { return field }
             let field = FilmHalation(light: light, profile: profile, shortSide: min(size.width, size.height),
                                      quality: .normal, clippedHighlights: clipped, reusable: true)
-            reflections[profile] = field
+            reflections[key] = field
             return field
         }
+    }
+
+    func thumbnail(for item: CameraLUT, file: URL) throws -> CGImage {
+        try Task.checkCancellation()
+        try prepareSource()
+        var selected = recipe
+        if selected.sceneLUT?.id != item.id { selected.lut = try item.loaded(from: file) }
+        let image = try renderer.develop(filmLight: source, recipe: selected, quality: .normal,
+                                         frameSize: source.extent.size, clippedHighlights: false)
+        guard let thumb = Self.context.createCGImage(image, from: image.extent, format: .RGBA8,
+                                                    colorSpace: CameraColor.display) else {
+            throw CameraPhotoError.processing
+        }
+        return thumb
     }
 }
 #endif

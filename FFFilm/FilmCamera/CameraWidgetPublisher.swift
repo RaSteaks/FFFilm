@@ -36,16 +36,18 @@ final class CameraWidgetPublisher {
     }
 
     func publish(position: RollPosition) {
-        let snapshot = CameraWidgetSnapshot(stock: preferences.stock, position: position, updatedAt: .now)
+        let snapshot = CameraWidgetSnapshot(stock: preferences.stock, position: position, updatedAt: .now,
+                                            lutName: preferences.luts.selected?.name)
         // Capture the queue tail on the main actor so a slow disk can't reorder a stock switch
         // and a shutter commit. Neither disk I/O nor WidgetKit blocks the camera's reservation.
         lastWrite = Task.detached(priority: .utility) { [store, lastWrite, weak self] in
             await lastWrite?.value
             let previous = store.read()
-            guard previous?.stock != snapshot.stock || previous?.position != snapshot.position else { return }
+            let changed = previous?.stock != snapshot.stock || previous?.lutName != snapshot.lutName
+            guard changed || previous?.position != snapshot.position else { return }
             do {
                 try store.write(snapshot)
-                await self?.didWrite(stockChanged: previous?.stock != snapshot.stock)
+                await self?.didWrite(stockChanged: changed)
             } catch {
                 // The ledger remains authoritative. The next publish will compare against disk again.
                 Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraWidget")

@@ -44,7 +44,7 @@ extension CameraMeteringMode {
     }
 }
 
-/// Auto meters and applies the user's EV trim. Pro only reads the scene.
+/// Auto and both priority programs meter continuously. M only reads the scene.
 struct CameraExposurePanel: View {
     let model: FilmCameraModel
     let setup: CameraSetup
@@ -53,7 +53,10 @@ struct CameraExposurePanel: View {
     @State private var reading: Float?
 
     private func hint(_ mode: CameraMeteringMode) -> String {
-        if model.controls.manual != nil {
+        if let manual = model.controls.manual {
+            if manual.program != .manual {
+                return AppText.key("camera.program." + manual.program.rawValue + ".hint")
+            }
             return AppText.key(mode.hasMovableRegion ? "camera.metering.proArea" : "camera.metering.pro")
         }
         return AppText.key(model.lock == .off ? mode.nameKey + ".hint" : "camera.metering.locked")
@@ -62,6 +65,16 @@ struct CameraExposurePanel: View {
     var body: some View {
         VStack(spacing: 8) {
             let current = model.preferences.metering
+            if let manual = model.controls.manual, setup.iso != nil, setup.seconds != nil {
+                TouchSegments(title: "camera.program", values: CameraManual.Program.allCases,
+                              selection: Binding(get: { manual.program }, set: { program in
+                                  model.setMeter { $0.program = program }
+                              }), identifier: "camera-program", minHeight: 44,
+                              name: { AppText.key("camera.program." + $0.rawValue) },
+                              segmentIdentifier: { "camera-program-" + $0.rawValue }) { program in
+                    Text(verbatim: program.rawValue).font(.subheadline.bold()).cameraUpright()
+                }
+            }
             HStack(spacing: 4) {
                 ForEach(CameraMeteringMode.allCases, id: \.self) { mode in
                     let selected = current == mode
@@ -97,7 +110,7 @@ struct CameraExposurePanel: View {
                     .font(.caption).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if model.controls.manual != nil {
+            if !model.acceptsBias {
                 let value = reading.map { CameraHistogramStyle.filmOffset($0) } ?? "—"
                 let key = current == .smart ? "camera.metering.systemOffset" : "camera.metering.grayOffset"
                 Text(verbatim: turn.sideways ? value : String(format: AppText.key(key), value))
@@ -121,7 +134,21 @@ struct CameraExposurePanel: View {
                         }
                     }
             } else {
-                if !turn.sideways, !model.lock.held.contains(.exposure), let offset = model.feed.filmOffset {
+                if let manual = model.controls.manual {
+                    HStack {
+                        if let meter = model.applied {
+                            Text(verbatim: CameraReadout.aperture(manual.aperture) + "   ISO " + CameraReadout.iso(meter.iso)
+                                 + "   " + CameraReadout.shutter(manual.seconds))
+                        }
+                        if let limit = model.exposureLimit {
+                            Label(CameraHistogramStyle.filmOffset(limit), systemImage: "exclamationmark.triangle")
+                                .accessibilityIdentifier("camera-exposure-limit")
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                    .cameraUprightTaking()
+                } else if !turn.sideways, !model.lock.held.contains(.exposure), let offset = model.feed.filmOffset {
                     Text(verbatim: String(format: AppText.key("camera.metering.film"), CameraHistogramStyle.filmOffset(offset)))
                         .font(.caption.monospacedDigit()).foregroundStyle(Palette.muted)
                         .accessibilityIdentifier("camera-film-meter")
@@ -158,7 +185,7 @@ struct CameraExposurePanel: View {
 /// In a short, wide finder they run down the shutter side of the picture.
 struct CameraParameterPanel: View {
     enum Dial: String, CaseIterable, Identifiable {
-        case lens, iso, shutter, focus, filter, nd
+        case lens, iso, aperture, shutter, focus, filter, nd
         var id: Self { self }
         var name: String { AppText.key("camera.dial." + rawValue) }
         var caption: String {
@@ -187,12 +214,16 @@ struct CameraParameterPanel: View {
     @State private var settled = false
     @Environment(\.cameraTurn) private var turn
     @ScaledMetric(relativeTo: .caption) private var readingWidth: CGFloat = 45
+    private var dials: [Dial] {
+        manual.program == .manual ? [.lens, .iso, .shutter, .focus, .filter, .nd] : Dial.allCases
+    }
 
     private func available(_ dial: Dial) -> Bool {
         switch dial {
         case .lens, .filter, .nd: true
         case .iso: setup.iso != nil
-        case .shutter: setup.seconds != nil
+        case .aperture: manual.program == .aperture
+        case .shutter: setup.seconds != nil && manual.program != .aperture
         case .focus: setup.manualFocus
         }
     }
@@ -205,7 +236,11 @@ struct CameraParameterPanel: View {
             }
             return CameraZoomDial.title(setup.lens.factor * model.controls.zoom) + "×"
         case .iso: return setup.iso == nil ? "AE" : CameraReadout.iso(manual.iso)
-        case .shutter: return setup.seconds == nil ? "AE" : CameraReadout.shutter(manual.seconds)
+        case .aperture:
+            return (manual.program == .shutter ? "A" : "") + CameraReadout.aperture(manual.aperture)
+        case .shutter:
+            if manual.program == .aperture { return "A" + CameraReadout.shutter(manual.seconds) }
+            return setup.seconds == nil ? "AE" : CameraReadout.shutter(manual.seconds)
         case .focus:
             guard setup.manualFocus else { return setup.locks.contains(.focus) ? "AF" : "—" }
             return manual.focus.map { "MF " + CameraReadout.focus($0) } ?? "AF"
@@ -247,13 +282,13 @@ struct CameraParameterPanel: View {
             }
             HStack(spacing: 6) {
                 autoButton
-                // All six fit a normal phone. Only scroll if the window or
-                // text size would otherwise shrink their touch targets.
+                // Av/Tv add an aperture readout. Scroll rather than shrinking
+                // the touch targets on narrow screens.
                 let minimum = max(44, min(76, readingWidth))
-                let count = CGFloat(Dial.allCases.count)
+                let count = CGFloat(dials.count)
                 ScrollView(.horizontal) {
                     HStack(spacing: 2) {
-                        ForEach(Dial.allCases) { dial in
+                        ForEach(dials) { dial in
                             readout(dial)
                                 .containerRelativeFrame(.horizontal) { width, _ in
                                     max(minimum, (width - 2 * (count - 1)) / count)
@@ -297,7 +332,7 @@ struct CameraParameterPanel: View {
             .padding(4)
             .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 16))
             VStack(spacing: 2) {
-                ForEach(Dial.allCases) { dial in readout(dial) }
+                ForEach(dials) { dial in readout(dial) }
             }
             .frame(width: Self.sideReadings)
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -378,8 +413,13 @@ struct CameraParameterPanel: View {
                 }
                 .accessibilityHint("camera.gainScale")
             }
+        case .aperture:
+            ruler(dial, stops: CameraReadout.apertureStops(setup.apertures), current: manual.aperture,
+                  label: CameraReadout.aperture) { setting in
+                model.setMeter { $0.aperture = setting }
+            }
         case .shutter:
-            if let limits = setup.seconds {
+            if let limits = manual.program == .manual ? setup.seconds : setup.filmTimes {
                 ruler(dial, stops: CameraReadout.shutterStops(limits), current: manual.seconds,
                       label: CameraReadout.shutter) { setting in
                     model.setMeter { $0.seconds = setting }
@@ -416,7 +456,7 @@ struct CameraParameterPanel: View {
     private func ruler(_ dial: Dial, stops: [Double], current: Double, label: @escaping (Double) -> String,
                        select: @escaping (Double) -> Void) -> some View {
         let nearest = stops.min { abs($0 - current) < abs($1 - current) }
-        let spacing: CGFloat = dial == .shutter ? 62 : 46
+        let spacing: CGFloat = dial == .shutter || dial == .aperture ? 62 : 46
         return RulerDial(values: stops, selection: stops.contains(current) ? current : nil, parking: nearest,
                          spacing: vertical ? 44 : spacing,
                          identifier: "camera-ruler-" + dial.rawValue, accessibilityLabel: Text(verbatim: dial.name),
@@ -427,14 +467,24 @@ struct CameraParameterPanel: View {
     private func status(_ dial: Dial, stacked: Bool) -> some View {
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
-            if dial == .iso {
+            if let limit = model.exposureLimit {
+                Label(CameraHistogramStyle.filmOffset(limit), systemImage: "exclamationmark.triangle")
+                    .accessibilityIdentifier("camera-exposure-limit")
+            }
+            if let stock = model.preferences.simulatedStock, manual.program != .manual, let meter = model.applied,
+               let film = manual.filmExposure(meter: meter, setup: setup, stock: stock),
+               film.reciprocityLoss > 0.005 {
+                let sign = model.preferences.compensateReciprocity ? 1.0 : -1.0
+                Text(verbatim: AppText.key("camera.reciprocity.short") + String(format: " %+.2f EV", sign * film.reciprocityLoss))
+                    .accessibilityIdentifier("camera-reciprocity-reading")
+            } else if let stock = model.preferences.simulatedStock, dial == .iso && model.exposureLimit == nil {
                 // The fixed speed belongs to the film. The live reading beside
                 // it is the phone's gain, even when the numbers happen to match.
-                Text(verbatim: model.preferences.stock.specification(stacked: stacked))
+                Text(verbatim: stock.specification(stacked: stacked))
                     .accessibilityIdentifier("camera-film-specification")
             }
             detail(dial)
-            if model.preferences.autoCorrectScan && model.preferences.stock.balanceKelvin != nil {
+            if model.preferences.autoCorrectScan && model.preferences.simulatedStock?.balanceKelvin != nil {
                 Image(systemName: "wand.and.stars")
                     .accessibilityLabel("camera.scanActive")
                     .accessibilityIdentifier("camera-scan-active")
@@ -455,9 +505,18 @@ struct CameraParameterPanel: View {
             Text(verbatim: manual.filter.detail).accessibilityIdentifier("camera-filter-detail")
         case .nd:
             Text(verbatim: manual.nd.detail).accessibilityIdentifier("camera-nd-detail")
-        case .iso, .shutter, .focus:
-            CameraReading(model: model, dial: dial, manual: manual, requested: value(dial), settled: settled)
-                .layoutPriority(1)
+        case .aperture, .iso, .shutter, .focus:
+            if manual.program != .manual, dial == .aperture || dial == .shutter, let meter = model.applied {
+                let native = CameraReadout.aperture(Double(meter.aperture))
+                let simulated = setup.lensAperture == nil || manual.aperture > setup.apertures.lowerBound
+                    || manual.seconds > (setup.seconds?.upperBound ?? 0)
+                Text(verbatim: AppText.key(simulated ? "camera.program.simulated" : "camera.applied")
+                     + " " + native + "  " + CameraReadout.shutter(meter.seconds))
+                    .accessibilityIdentifier("camera-priority-reading")
+            } else {
+                CameraReading(model: model, dial: dial, manual: manual, requested: value(dial), settled: settled)
+                    .layoutPriority(1)
+            }
         }
     }
 }
@@ -514,6 +573,7 @@ struct CameraStockChooser: View {
     let close: () -> Void
     @State private var previews = StockPreviews()
     @State private var attempt = 0
+    @State private var failed = false
 
     private struct Job: Hashable {
         let comparison: FilmCameraModel.Comparison
@@ -525,16 +585,19 @@ struct CameraStockChooser: View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 145, maximum: 256), spacing: 12, alignment: .top)],
                       alignment: .leading, spacing: 16) {
-                ForEach(FilmStock.allCases) { stock in
+                ForEach(model.preferences.looks) { look in
                     Button {
-                        model.selectStock(stock)
-                        close()
-                    } label: { cell(stock) }
+                        do {
+                            try model.selectLook(look)
+                            close()
+                        } catch { failed = true }
+                    } label: { cell(look) }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text(verbatim: stock.brand + " " + stock.name + ", " + stock.specification()
-                        + ", " + model.delivery.position(stock).spoken))
-                    .accessibilityIdentifier("camera-stock-" + stock.rawValue)
-                    .accessibilityAddTraits(stock == model.preferences.stock ? .isSelected : [])
+                    .disabled(model.shooting)
+                    .accessibilityLabel(Text(verbatim: look.spoken + ", " + specification(look)
+                        + ", " + model.delivery.position(for: look).spoken))
+                    .accessibilityIdentifier("camera-stock-" + look.id)
+                    .accessibilityAddTraits(look == model.preferences.look ? .isSelected : [])
                 }
             }
             .padding(16)
@@ -547,20 +610,32 @@ struct CameraStockChooser: View {
             }
         }
         .navigationTitle("camera.chooseFilm")
+        .alert("camera.lut.failed", isPresented: $failed) { Button("negative.done", role: .cancel) {} }
         .background(Palette.background)
         // Runs again for the first frame, a new lens, aspect or orientation.
         .task(id: Job(comparison: comparison, attempt: attempt)) { await previews.render(comparison, of: model) }
     }
 
-    private func cell(_ stock: FilmStock) -> some View {
-        let selected = stock == model.preferences.stock
+    private func specification(_ look: CameraLook) -> String {
+        switch look {
+        case .stock(let stock): stock.specification()
+        case .lut(let id, _): model.preferences.luts.items.first { $0.id == id }?.conversion?.label ?? "3D LUT"
+        }
+    }
+
+    private func cell(_ look: CameraLook) -> some View {
+        let selected = look == model.preferences.look
+        let brand = switch look {
+        case .stock(let stock): stock.brand
+        case .lut: "3D LUT"
+        }
         // The current gate, whole. Very long or tall gates sit in a calmer cell.
         let ratio = model.preferences.aspect.ratio(portrait: model.portrait)
         return VStack(alignment: .leading, spacing: 6) {
             ZStack {
                 Rectangle().fill(.black).aspectRatio(min(1.5, max(0.75, ratio)), contentMode: .fit)
                     .overlay {
-                        if let thumb = previews.images[stock] {
+                        if let thumb = previews.images[look] {
                             Image(decorative: thumb, scale: 1).resizable().scaledToFit()
                         } else if previews.incomplete || model.error != nil {
                             Image(systemName: "film").foregroundStyle(Palette.muted)
@@ -574,11 +649,11 @@ struct CameraStockChooser: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10))
-            Text(verbatim: stock.name).font(.subheadline.weight(.semibold))
+            Text(verbatim: look.name).font(.subheadline.weight(.semibold))
                 .lineLimit(1).minimumScaleFactor(0.6)
-            Text(verbatim: stock.specification())
+            Text(verbatim: specification(look))
                 .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
-            Text(verbatim: stock.brand + " · " + model.delivery.position(stock).label)
+            Text(verbatim: brand + " · " + model.delivery.position(for: look).label)
                 .font(.caption2.monospaced()).foregroundStyle(Palette.muted)
                 .lineLimit(1).minimumScaleFactor(0.6)
         }

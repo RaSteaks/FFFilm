@@ -13,6 +13,7 @@ nonisolated enum CameraReadout {
     }
 
     static func iso(_ value: Float) -> String { String(format: "%.0f", value) }
+    static func aperture(_ value: Double) -> String { "ƒ/" + trimmed(value, places: 1) }
     static func focus(_ value: Float) -> String { String(format: "%.2f", value) }
 
     /// Conventional third stops plus both actual device limits. An arbitrary
@@ -32,6 +33,12 @@ nonisolated enum CameraReadout {
                             32000, 40000, 50000, 64000, 80000, 100000]
         return stops(denominators.reversed().map { 1 / $0 } + [1.3, 1.6, 2, 2.5, 3, 4, 5, 6, 8, 10, 15, 20, 30],
                      within: range)
+    }
+
+    /// The real lens opening is the first stop, even between standard markings.
+    static func apertureStops(_ range: ClosedRange<Double>) -> [Double] {
+        stops([1, 1.1, 1.2, 1.4, 1.6, 1.8, 2, 2.2, 2.5, 2.8, 3.2, 3.5, 4, 4.5, 5,
+               5.6, 6.3, 7.1, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22], within: range)
     }
 
     private static func stops(_ values: [Double], within range: ClosedRange<Double>) -> [Double] {

@@ -73,16 +73,37 @@ struct CalculatorEngine {
     }
 
     func availableSensorFrameRates(for settings: CaptureSettings) -> [Double] {
+        sensorRates(for: settings).presets
+    }
+
+    /// A list of stops is exhaustive only for fixed-cadence profiles. Other
+    /// formats scale their recording rate with the actual sensor cadence.
+    struct SensorRates {
+        let presets: [Double]
+        var range: ClosedRange<Double>?
+
+        func nearest(_ fps: Double) -> Double? {
+            guard let range else { return presets.min { abs($0 - fps) < abs($1 - fps) } }
+            // Continuous limits can fall outside the ruler's presets. Keep
+            // the same thousandth-of-a-frame precision as typed rates.
+            let bounded = min(range.upperBound, max(range.lowerBound, fps))
+            return (bounded * 1_000).rounded() / 1_000
+        }
+
+        func accepts(_ fps: Double) -> Bool { nearest(fps) == fps }
+    }
+
+    func sensorRates(for settings: CaptureSettings) -> SensorRates {
         let selectedCamera = camera(id: settings.cameraId)
         if selectedCamera.isStandaloneProRes {
-            return catalog.projectFrameRates
+            return SensorRates(presets: catalog.projectFrameRates)
         }
 
         let selectedMode = mode(for: settings, camera: selectedCamera)
         let selectedResolution = resolution(for: settings, mode: selectedMode)
         let selectedCodec = codec(for: settings)
         if let reference = selectedResolution.references?[selectedCodec.id] {
-            if let rates = reference.frameRates { return rates }
+            if let rates = reference.frameRates { return SensorRates(presets: rates) }
             let limit = reference.cardFps?[settings.mediaId] ?? reference.maximumFps
             // Card speeds limit the same continuous recording range. Keep lower
             // endpoints (e.g. 35 fps) selectable after moving to a faster card.
@@ -91,7 +112,7 @@ struct CalculatorEngine {
             if let cardFps = reference.cardFps {
                 rates.formUnion(cardFps.values.filter { $0 <= limit })
             }
-            return rates.sorted()
+            return SensorRates(presets: rates.sorted(), range: (selectedResolution.minSensorFps ?? 1)...limit)
         }
         let cameraMaximum = selectedCamera.supportsSensorOverdrive == true && !settings.sensorOverdrive
             ? selectedCamera.maxSensorFpsWithoutOverdrive ?? selectedCamera.maxSensorFps ?? 60
@@ -107,10 +128,16 @@ struct CalculatorEngine {
         if let minimum = selectedResolution.minSensorFps {
             candidates += [minimum, maximum]
         }
-        return Array(Set(candidates)).sorted().filter { rate in
+        let presets = Set(candidates).sorted().filter { rate in
             rate >= (selectedResolution.minSensorFps ?? 0)
                 && rate <= maximum && (tableRow == nil || tableRow?[rateKey(rate)] != nil)
         }
+        if tableRow != nil || selectedCodec.rateModel == .unavailable {
+            return SensorRates(presets: presets)
+        }
+        // Use 1 fps as the planning floor unless the mode specifies its own
+        // minimum (including sub-frame rates on some Kinefinity bodies).
+        return SensorRates(presets: presets, range: (selectedResolution.minSensorFps ?? 1)...maximum)
     }
 
     /// Known catalog aliases preserve the requested format and are safe to accept in a shared link.
@@ -139,17 +166,20 @@ struct CalculatorEngine {
         output.modeId = selectedMode.id
         output.resolutionId = resolution(for: output, mode: selectedMode).id
         output.codecId = codec(for: output).id
-        output.projectFps = normalizedRate(output.projectFps, available: catalog.projectFrameRates)
+        output.projectFps = SensorRates(presets: catalog.projectFrameRates).nearest(output.projectFps) ?? output.projectFps
         // Clear unsupported camera flags before validating cadence so normalization
         // keeps deriving limits from the effective settings as rate policy evolves.
         if selectedCamera.supportsSensorOverdrive != true {
             output.sensorOverdrive = false
         }
-        output.sensorFps = normalizedRate(output.sensorFps, available: availableSensorFrameRates(for: output))
+        let rate = sensorRates(for: output).nearest(output.sensorFps) ?? output.sensorFps
+        // A format or card limit replaces the requested rate with a
+        // catalog value. The store retains the original request separately.
+        if rate != output.sensorFps { output.sensorCadence = SensorCadence(fps: rate) }
         output.shootHours = min(max(output.shootHours, CaptureSettings.shootHoursRange.lowerBound),
                                  CaptureSettings.shootHoursRange.upperBound)
         if selectedCamera.isStandaloneProRes {
-            output.sensorFps = output.projectFps
+            output.sensorCadence = SensorCadence(fps: output.projectFps)
         }
         return output
     }
@@ -534,10 +564,6 @@ struct CalculatorEngine {
         return Double(resolution.width * resolution.height)
             * (codec.effectiveBitsPerPixel ?? 0)
             * fps / 1_000_000
-    }
-
-    private func normalizedRate(_ rate: Double, available: [Double]) -> Double {
-        available.min { abs($0 - rate) < abs($1 - rate) } ?? rate
     }
 
     private func publishedRateKey(camera: CameraProfile, codec: CodecProfile, resolution: Resolution) -> String {

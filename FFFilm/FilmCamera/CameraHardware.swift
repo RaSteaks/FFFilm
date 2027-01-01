@@ -4,6 +4,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import QuartzCore
+import simd
 
 nonisolated struct CameraLens: Identifiable, Equatable, Sendable {
     let id: String
@@ -45,6 +46,7 @@ nonisolated struct CameraMeter: Equatable, Sendable {
     var seconds: Double = 1 / 125
     var focus: Float = 0.6
     var kelvin: Float = 5200
+    var whitePoint: CameraWhitePoint?
     var aperture: Float = 1.8
 
     /// Metered settings, before any simulated lens filters. All comparisons
@@ -59,11 +61,19 @@ nonisolated struct CameraMeter: Equatable, Sendable {
 /// Pro controls never write the measured illuminant back to the device.
 /// A nil focus keeps autofocus independent of the locked exposure.
 nonisolated struct CameraManual: Equatable, Sendable {
+    enum Program: String, CaseIterable, Sendable {
+        case manual = "M", aperture = "Av", shutter = "Tv"
+    }
+
     var iso: Float
     var seconds: Double
     var focus: Float?
     var filter: FilmFilter = .clear
     var nd: FilmND = .clear
+    var program: Program = .manual
+    var aperture: Double = 1.8
+
+    var filterLoss: Double { filter.stopLoss + Double(nd.rawValue) }
 }
 
 /// Each dial has its own completion stream. An older focus completion cannot
@@ -106,6 +116,52 @@ nonisolated struct CameraControls: Equatable, Sendable {
     var zoom: CGFloat = 1
 }
 
+/// Optional, validated sensor/decoder characterizations. A phone model
+/// alone does not identify a lens, capture path or effective observer.
+/// Only the immutable asset identifier and covered stocks enter a journal.
+nonisolated struct CameraObserver: Equatable, Codable, Sendable {
+    let id: UUID
+    let stocks: [FilmStock]
+
+    struct Context: Decodable, Equatable, Sendable {
+        let model, lens, system, decoder: String
+        let front, speed: Bool
+        let signal: CameraSignal
+        let width, height: Int
+
+        func matches(_ filter: CIRAWFilter) -> Bool {
+            let size = filter.nativeSize
+            return decoder == filter.decoderVersion.rawValue && width == Int(max(size.width, size.height)) &&
+                height == Int(min(size.width, size.height))
+        }
+    }
+
+    struct Entry: Decodable, Sendable {
+        let capture: Context
+        let id: UUID
+        let stocks: [FilmStock]
+    }
+
+    private struct Catalog: Decodable { let entries: [Entry] }
+
+    static func profiles(device: AVCaptureDevice, signal: CameraSignal) -> [Entry] {
+        guard signal.isRAW, !device.isVirtualDevice,
+              let uri = Bundle.main.url(forResource: "FilmLayers_observers", withExtension: "plist"),
+              let catalog = try? PropertyListDecoder().decode(Catalog.self, from: Data(contentsOf: uri)) else { return [] }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let system = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        return catalog.entries.filter { entry in
+            let key = entry.capture
+            return key.model == device.modelID && key.lens == device.deviceType.rawValue &&
+                key.front == (device.position == .front) && key.signal == signal && key.system == system &&
+                entry.stocks.allSatisfy {
+                    Bundle.main.url(forResource: "FilmLayers_camera_\(entry.id.uuidString)_\($0.rawValue)",
+                                    withExtension: "plist") != nil
+                }
+        }
+    }
+}
+
 nonisolated struct CameraSetup: Sendable {
     let lenses: [CameraLens]
     let lens: CameraLens
@@ -119,7 +175,23 @@ nonisolated struct CameraSetup: Sendable {
     let manualFocus: Bool
     let focusPoint: Bool
     let locks: CameraLock
+    var lensAperture: Double?
+    var supportsExposurePoint = true
     var firstPresentation: (@Sendable () -> Void)?
+    var observers: [CameraObserver.Entry] = []
+
+    static let simulatedOpening = 1.8
+
+    // AVFoundation reports a read-only physical f-number. Never simulate a
+    // wider opening than the lens. With no readback the whole scale is virtual.
+    var apertures: ClosedRange<Double> {
+        let open = lensAperture ?? Self.simulatedOpening
+        return open...max(open, 22)
+    }
+
+    var filmTimes: ClosedRange<Double>? {
+        seconds.map { $0.lowerBound...max($0.upperBound, 30) }
+    }
 
     // Bayer requires 1× at the device. On a physical ProRAW lens, keeping
     // the whole sensor also avoids losing the high-resolution mode to zoom.
@@ -164,6 +236,19 @@ nonisolated struct CameraFrame: @unchecked Sendable {
     let sensor: CVPixelBuffer
     let previewCorrection: Float
     let systemExposureOffset: Float
+    // Snapshot the exact response used by this frame, even if a previous
+    // shot finishes calibration before its histogram is computed.
+    var response: CameraPreviewResponse = .identity
+    var turn: CameraPreviewExposure.Turn?
+    // A later dial command may already be queued by the time this frame
+    // reaches the finder. Only feed back light from a confirmed command.
+    var confirmedManual: CameraManual?
+    // These describe the buffer on the serial capture queue. A dial or a
+    // tap can change the requested framing before the main actor sees it.
+    var hardwareZoom: CGFloat = 1
+    var metering: CameraMeteringTarget = .smart(CameraMeteringTarget.center)
+    // Sampled from the unmirrored video before exposure correction or film.
+    var lightField: FilmLightField = .uniform
 }
 
 nonisolated enum CameraEvent: Sendable {
@@ -179,11 +264,19 @@ nonisolated enum CameraEvent: Sendable {
 }
 
 nonisolated struct CameraCapture: Sendable {
+    typealias Reference = (exposure: CameraExposureReference?, observer: CameraObserver?)
+
     let data: Data
     let meter: CameraMeter
-    // A short-lived reference to the owned, exposure-corrected camera frame.
-    // Only its pre-film light readings are saved alongside the DNG/JPEG.
+    // RAW registration needs the original video samples, not last shot's
+    // inverse response. Never retain a pixel buffer in the photo journal.
     var finder: CIImage?
+    var previewCorrection: Float = 0
+    var response: CameraPreviewResponse = .identity
+    var turn: CameraPreviewExposure.Turn?
+    var speedPriority = false
+    var workingToVideo = matrix_identity_float3x3
+    var calibrated: (@Sendable (CameraPreviewResponse) -> Void)?
 }
 
 typealias CameraCaptureResult = @Sendable (Result<CameraCapture, CameraPhotoError>) -> Void
@@ -279,6 +372,7 @@ nonisolated final class StillCamera: NSObject, CameraHardware, AVCaptureVideoDat
     private var requestedBias: Float = 0
     private var knownSignals: [String: [CameraSignal]] = [:]
     private var cropsInRenderer = false
+    private var requestedDeviceZoom: CGFloat = 1
     private var signal = CameraSignal.photo
     private var firstFramePending = false
     private var deferredPhotoStart = false
@@ -286,7 +380,16 @@ nonisolated final class StillCamera: NSObject, CameraHardware, AVCaptureVideoDat
     private var reducedUntil: CFTimeInterval = 0
     private var renderLimit: FinderQuality? = .normal
     private var motion = FinderMotion()
+    private var lightTracker = FilmLightTracker()
     private var previewExposure = CameraPreviewExposure()
+    private var previewCalibration = CameraPreviewResponse.Calibration()
+    // ProRAW with still-image fusion and a speed-priority manual capture
+    // can have different responses even on the same physical camera.
+    private struct PreviewInput: Equatable {
+        let lens: String
+        let speed: Bool
+    }
+    private var previewInput: PreviewInput?
     private var lastFinder: CameraFrame?
 
     override init() {
@@ -561,6 +664,7 @@ nonisolated final class StillCamera: NSObject, CameraHardware, AVCaptureVideoDat
         }
         let base = Self.baseZoom(camera)
         camera.videoZoomFactor = base
+        requestedDeviceZoom = base
         camera.unlockForConfiguration()
         // Each attempt owns a new output. A rejected ProRAW pipeline must
         // stay off when restarting in Bayer or processed-photo mode.
@@ -624,14 +728,20 @@ nonisolated final class StillCamera: NSObject, CameraHardware, AVCaptureVideoDat
             maxZoom: max(1, min(8, camera.maxAvailableVideoZoomFactor / base)),
             manualFocus: camera.isLockingFocusWithCustomLensPositionSupported,
             focusPoint: camera.isFocusPointOfInterestSupported || camera.isExposurePointOfInterestSupported,
-            locks: Self.locks(camera))
-        if deferredPhotoStart {
-            let token = generation
-            setup.firstPresentation = { [weak self] in
-                self?.queue.async { [weak self] in
-                    guard let self, self.generation == token else { return }
-                    self.startPhotoOutputIfNeeded()
-                }
+            locks: Self.locks(camera),
+            lensAperture: camera.lensAperture > 0 ? Double(camera.lensAperture) : nil,
+            supportsExposurePoint: camera.isExposurePointOfInterestSupported)
+        setup.observers = CameraObserver.profiles(device: camera, signal: signal)
+        let token = generation
+        setup.firstPresentation = { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self, self.generation == token, self.session.isRunning else { return }
+                self.startPhotoOutputIfNeeded()
+                // Prepare only this lens's full-size capture after the finder is visible.
+                // An immediate shutter never waits for this optional allocation.
+                guard self.shutter == nil, self.waitingShot == nil, let photo = self.photo,
+                      let device = self.device, let settings = self.photoSettings(photo, on: device) else { return }
+                photo.setPreparedPhotoSettingsArray([settings], completionHandler: nil)
             }
         }
         cropsInRenderer = setup.cropsInRenderer
@@ -679,7 +789,10 @@ nonisolated final class StillCamera: NSObject, CameraHardware, AVCaptureVideoDat
         renderLimit = .normal
         cadence = NegativeFrameCadence()
         motion = FinderMotion()
+        lightTracker = FilmLightTracker()
         previewExposure = CameraPreviewExposure()
+        previewCalibration = .init()
+        previewInput = nil
         lastFinder = nil
         waitingShot?.completion(.failure(.capture))
         waitingShot = nil
@@ -748,15 +861,18 @@ extension StillCamera {
                 }
                 if !cropsInRenderer, controls.zoom != values.zoom {
                     lastFinder = nil
+                    lightTracker = FilmLightTracker()
                     let zoom = Self.baseZoom(device) * values.zoom
-                    device.videoZoomFactor = min(device.maxAvailableVideoZoomFactor, max(device.minAvailableVideoZoomFactor, zoom))
+                    requestedDeviceZoom = min(device.maxAvailableVideoZoomFactor, max(device.minAvailableVideoZoomFactor, zoom))
+                    device.videoZoomFactor = requestedDeviceZoom
                 }
                 let custom = device.isExposureModeSupported(.custom)
                 let newTarget = values.metering != controls.metering
                 if changedMode || newTarget || values.lock != controls.lock {
                     configureMetering(values, on: device)
                 }
-                let ev = exposureMeter.configure(values, previous: controls, kelvin: Self.readMeter(device).kelvin,
+                let reading = Self.readMeter(device)
+                let ev = exposureMeter.configure(values, previous: controls, kelvin: reading.kelvin, duv: reading.whitePoint?.duv ?? 0,
                     customExposure: custom, supportsAE: device.isExposureModeSupported(.continuousAutoExposure),
                     range: device.minExposureTargetBias...device.maxExposureTargetBias)
                 if changedMode || requestedBias != ev {
@@ -765,9 +881,20 @@ extension StillCamera {
                 if let manual = values.manual {
                     let old = controls.manual
                     let format = device.activeFormat
-                    if custom, old?.seconds != manual.seconds || old?.iso != manual.iso {
-                        let seconds = CMTime(seconds: manual.seconds, preferredTimescale: 1_000_000_000)
-                        let time = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(seconds, format.maxExposureDuration))
+                    // Moving both film dials can leave the same sensor time.
+                    // Compare at the resolution of the hardware command.
+                    func sensorTime(_ value: CameraManual) -> CMTime {
+                        let native = device.lensAperture > 0 ? Double(device.lensAperture) : CameraSetup.simulatedOpening
+                        let duration = value.sensorTime(native: native)
+                        let seconds = CMTime(seconds: duration, preferredTimescale: 1_000_000_000)
+                        return CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(seconds, format.maxExposureDuration))
+                    }
+                    // A new point needs an exposure command even when both
+                    // dials are unchanged. Keep the priority program in custom
+                    // mode and wait for the first frame using the new point.
+                    let retarget = newTarget && manual.program != .manual && device.isExposurePointOfInterestSupported
+                    if custom, retarget || old.map(sensorTime) != sensorTime(manual) || old?.iso != manual.iso {
+                        let time = sensorTime(manual)
                         let iso = min(format.maxISO, max(format.minISO, manual.iso))
                         if !device.isAutoVideoFrameRateEnabled,
                            let interval = Self.shorterFrameDuration(exposure: time, current: device.activeVideoMaxFrameDuration,
@@ -781,7 +908,7 @@ extension StillCamera {
                         device.setFocusModeLocked(lensPosition: focus,
                                                   completionHandler: confirmation(for: .focus))
                     } else if manual.focus == nil, changedMode || old?.focus != nil || point != nil {
-                        // A tap in Pro AF must not re-meter a manual exposure.
+                        // AF is independent of the Smart meter target above.
                         if device.isFocusPointOfInterestSupported {
                             device.focusPointOfInterest = point ?? CGPoint(x: 0.5, y: 0.5)
                         }
@@ -827,6 +954,12 @@ extension StillCamera {
     /// Called under the configuration lock, before reapplying exposureMode.
     /// Setting an exposure point after a rectangle would erase the rectangle.
     private func configureMetering(_ values: CameraControls, on device: AVCaptureDevice) {
+        if let manual = values.manual, manual.program != .manual {
+            if case .smart(let point) = values.metering, device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = point
+            }
+            return
+        }
         guard device.isExposureModeSupported(.continuousAutoExposure) else { return }
         switch values.metering {
         case .smart(let point):
@@ -849,12 +982,14 @@ extension StillCamera {
         device.setExposureTargetBias(ev, completionHandler: confirmation(for: .bias))
     }
 
-    private func meter(_ buffer: CVPixelBuffer, on device: AVCaptureDevice, kelvin: Float, time: TimeInterval) throws {
+    private func meter(_ buffer: CVPixelBuffer, on device: AVCaptureDevice, reading: CameraMeter,
+                       response: CameraPreviewResponse, time: TimeInterval) throws {
         guard device.exposureMode == .continuousAutoExposure, !device.isAdjustingExposure,
               !adjustments.needsFrame, shutter == nil, waitingShot == nil || exposureMeter.needsSample else { return }
         let range = device.minExposureTargetBias...device.maxExposureTargetBias
-        guard let ev = exposureMeter.update(buffer, time: time, controls: controls, kelvin: kelvin,
-                                            range: range, waiting: waitingShot != nil) else { return }
+        guard let ev = exposureMeter.update(buffer, time: time, controls: controls, kelvin: reading.kelvin,
+                                            duv: reading.whitePoint?.duv ?? 0,
+                                            range: range, waiting: waitingShot != nil, response: response) else { return }
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
         setBias(ev, on: device)
@@ -903,19 +1038,22 @@ extension StillCamera {
             }
             if exposureReady {
                 let meter = Self.readMeter(device)
-                var finder: CIImage?
+                var finder: CameraFrame?
                 // A rapid dial turn may have settled before another frame made
                 // it through the UI delivery gate. Never undo that turn.
-                if let lastFinder, lastFinder.rotation == rotation, let then = lastFinder.meter.ev100,
+                if let lastFinder, lastFinder.rotation == rotation, previewInput == inputContext(device),
+                   let then = lastFinder.meter.ev100,
                    let now = meter.ev100, abs(then - now) < 0.15 {
-                    finder = lastFinder.image
+                    finder = lastFinder
                 }
                 captureStill(rotation: rotation, meter: meter, finder: finder, completion: completion)
                 return
             }
             let id = UUID()
             waitingShot = (id, rotation, completion)
-            let timeout = max(5, 4 * (controls.manual?.seconds ?? 0) + 1)
+            let native = device.lensAperture > 0 ? Double(device.lensAperture) : CameraSetup.simulatedOpening
+            let duration = controls.manual?.sensorTime(native: native) ?? 0
+            let timeout = max(5, 4 * min(duration, device.activeFormat.maxExposureDuration.seconds) + 1)
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self, let shot = self.waitingShot, shot.id == id else { return }
                 self.waitingShot = nil
@@ -926,23 +1064,60 @@ extension StillCamera {
         }
     }
 
-    private func captureStill(rotation: CGFloat, meter: CameraMeter, finder: CIImage?,
+    private func inputContext(_ device: AVCaptureDevice) -> PreviewInput? {
+        let physical = device.isVirtualDevice ? device.activePrimaryConstituent : device
+        guard let physical else { return nil }
+        let speed = signal == .bayerRAW || device.exposureMode == .custom || device.exposureMode == .locked
+        return PreviewInput(lens: physical.uniqueID, speed: speed)
+    }
+
+    // A prepared setting is a resource hint. Each shutter needs a new unique
+    // request reflecting the current exposure mode and supported pixel formats.
+    private func photoSettings(_ photo: AVCapturePhotoOutput, on device: AVCaptureDevice) -> AVCapturePhotoSettings? {
+        formats(of: photo).settings(for: signal, dimensions: photo.maxPhotoDimensions,
+                                    preserveExposure: device.exposureMode == .custom || device.exposureMode == .locked)
+    }
+
+    private func captureStill(rotation: CGFloat, meter: CameraMeter, finder: CameraFrame?,
                               completion: @escaping CameraCaptureResult) {
         // An immediate shutter or a covered finder may beat the drawable.
         startPhotoOutputIfNeeded()
         guard let device, let photo, let connection = photo.connection(with: .video), connection.isActive,
               connection.isVideoRotationAngleSupported(rotation),
               signal != .bayerRAW || (device.videoZoomFactor == 1 && connection.videoScaleAndCropFactor == 1),
-              let settings = formats(of: photo).settings(for: signal, dimensions: photo.maxPhotoDimensions,
-                                                        preserveExposure: device.exposureMode == .custom || device.exposureMode == .locked)
+              let settings = photoSettings(photo, on: device)
         else {
             completion(.failure(.capture))
             return
         }
         connection.videoRotationAngle = rotation
-        let delegate = StillDelegate(expectsRAW: signal.isRAW) { [weak self] result in
+        let raw = signal.isRAW
+        let speed = settings.photoQualityPrioritization == .speed
+        let token = generation
+        let input = previewInput
+        let delegate = StillDelegate(expectsRAW: raw) { [weak self] result in
             self?.queue.async { [weak self] in self?.shutter = nil }
-            completion(result.map { CameraCapture(data: $0, meter: meter, finder: finder) })
+            completion(result.map { data in
+                var shot = CameraCapture(data: data, meter: meter, finder: finder?.image)
+                shot.speedPriority = speed
+                if raw, let finder {
+                    shot.finder = Self.upright(finder.sensor, angle: rotation)
+                    shot.previewCorrection = finder.previewCorrection
+                    shot.response = finder.response
+                    shot.turn = finder.turn
+                    shot.workingToVideo = CameraSampleMeter.workingToVideo(finder.sensor)
+                    shot.calibrated = { [weak self] response in
+                        self?.queue.async { [weak self] in
+                            guard let self, self.generation == token, let input,
+                                  self.previewInput == input, speed == input.speed else { return }
+                            self.previewCalibration.record(response, kelvin: meter.kelvin)
+                            self.lightTracker = FilmLightTracker()
+                            self.previewExposure.adopt(response)
+                        }
+                    }
+                }
+                return shot
+            })
         }
         shutter = delegate
         photo.capturePhoto(with: settings, delegate: delegate)
@@ -954,10 +1129,20 @@ extension StillCamera {
         let gains = device.deviceWhiteBalanceGains
         let maxGain = device.maxWhiteBalanceGain
         let valid = [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy { $0 >= 1 && $0 <= maxGain }
-        let kelvin = valid ? device.temperatureAndTintValues(for: gains)
-                           : AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: 5200, tint: 0)
-        return CameraMeter(iso: device.iso, seconds: device.exposureDuration.seconds, focus: device.lensPosition,
-                           kelvin: kelvin.temperature.isFinite ? kelvin.temperature : 5200, aperture: device.lensAperture)
+        var reading = CameraMeter(iso: device.iso, seconds: device.exposureDuration.seconds,
+                                  focus: device.lensPosition, aperture: device.lensAperture)
+        guard valid else { return reading }
+        let balance = device.temperatureAndTintValues(for: gains)
+        guard balance.temperature.isFinite else { return reading }
+        reading.kelvin = balance.temperature
+        // AVFoundation knows the active camera's RGB sensitivities. Ask
+        // that device for chromaticity instead of treating gains as XYZ.
+        let xy = device.chromaticityValues(for: gains)
+        if balance.tint.isFinite, let duv = CameraColor.duv(x: xy.x, y: xy.y, kelvin: reading.kelvin) {
+            reading.whitePoint = CameraWhitePoint(gains: SIMD3(gains.redGain, gains.greenGain, gains.blueGain),
+                                                  tint: balance.tint, duv: duv)
+        }
+        return reading
     }
 
     private static func upright(_ buffer: CVPixelBuffer, angle: CGFloat) -> CIImage {
@@ -989,11 +1174,20 @@ extension StillCamera {
         // the first reading or the shutter waiting for its bias confirmation.
         let now = CACurrentMediaTime()
         let reading = Self.readMeter(device)
-        do { try meter(previewBuffer, on: device, kelvin: reading.kelvin, time: now) }
+        let input = inputContext(device)
+        if previewInput != input {
+            previewInput = input
+            previewCalibration = .init()
+            previewExposure = .init()
+            lightTracker = .init()
+            lastFinder = nil
+        }
+        let response = previewCalibration.response(at: reading.kelvin)
+        do { try meter(previewBuffer, on: device, reading: reading, response: response, time: now) }
         catch { fail("negative.error.camera"); return }
         let confirmed = exposureReady ? waitingShot : nil
         if confirmed != nil { waitingShot = nil }
-        var reference: CIImage?
+        var reference: CameraFrame?
         // A new setting qualifies on this exact buffer. Even if the UI is
         // busy or the preview pool is exhausted, do not lose the shutter.
         defer {
@@ -1025,20 +1219,41 @@ extension StillCamera {
             return
         }
         var quality = cameraLimit.limited(by: renderLimit ?? .minimum)
-        if let light = CameraSampleMeter.linearSamples(owned, region: CGRect(x: 0, y: 0, width: 1, height: 1), count: 16) {
-            quality = quality.limited(by: motion.limit(light: light, now: now))
+        var moving = false
+        if let light = CameraSampleMeter.meterSamples(owned, region: CGRect(x: 0, y: 0, width: 1, height: 1), count: 16) {
+            let motionLimit = motion.limit(light: light.map(\.level), now: now)
+            quality = quality.limited(by: motionLimit)
+            moving = motionLimit != .normal
             if controls.manual != nil, device.exposureMode == .custom, !adjustments.needsFrame {
-                previewExposure.observe(light: light, meter: reading, time: now)
+                // Keep the grid correspondence but exclude channel clipping
+                // from the dial response, just like a white plateau.
+                previewExposure.observe(light: light.map { $0.clipped ? 1 : $0.level },
+                                        meter: reading, time: now, response: response)
             }
         }
         // Keep showing the latest frame while AE is settling, but only
         // retain confirmed light as a reference for the independent still.
-        let image = previewExposure.applying(to: Self.upright(owned, angle: angle))
+        let image: CIImage
+        do {
+            image = previewExposure.applying(to: try response.applying(to: Self.upright(owned, angle: angle)))
+        } catch {
+            fail("negative.error.render")
+            return
+        }
+        // A virtual camera's actual zoom can lag the command. Keep the
+        // picture live but don't seed spatial history with that transition.
+        let zoomSettled = cropsInRenderer || abs(device.videoZoomFactor - requestedDeviceZoom) < 0.001
+        let field = lightTracker.update(sensor: owned, rotation: angle, meter: reading, now: now,
+                                        moving: moving || !zoomSettled, reduced: quality != .normal, response: response)
         let frame = CameraFrame(image: image, rotation: angle, meter: reading, quality: quality,
                                 sensor: owned, previewCorrection: previewExposure.correction,
-                                systemExposureOffset: device.exposureTargetOffset)
-        if exposureReady { lastFinder = frame }
-        if confirmed?.angle == angle { reference = image }
+                                systemExposureOffset: device.exposureTargetOffset, response: response,
+                                turn: previewExposure.turn,
+                                confirmedManual: exposureReady && zoomSettled ? controls.manual : nil,
+                                hardwareZoom: cropsInRenderer ? 1 : controls.zoom,
+                                metering: controls.metering, lightField: field)
+        if exposureReady && zoomSettled { lastFinder = frame }
+        if confirmed?.angle == angle && zoomSettled { reference = frame }
         guard sendFrame else { return }
         delivering = true
         let token = generation

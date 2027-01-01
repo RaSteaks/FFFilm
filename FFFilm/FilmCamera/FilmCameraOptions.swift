@@ -159,6 +159,7 @@ nonisolated enum CameraPreference {
     static let plain = "fffilm.camera.plain"
     static let original = "fffilm.camera.original"
     static let autoCorrectScan = "fffilm.camera.autoCorrectScan"
+    static let compensateReciprocity = "fffilm.camera.compensateReciprocity"
     static let tint = "fffilm.camera.tint"
     static let stock = "fffilm.camera.stock"
     static let aspect = "fffilm.camera.aspect"
@@ -210,11 +211,76 @@ nonisolated enum CameraSignal: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// Device AWB and the user's creative tint are independent. Store the
+/// device conversion with the gains so recovery never needs that lens.
+nonisolated struct CameraWhitePoint: Codable, Equatable, Sendable {
+    let gains: SIMD3<Float>
+    let tint: Float
+    let duv: Float
+}
+
+/// Coordinates for one illuminant. The finder, comparisons and shutter
+/// journal share the global estimate and any local FilmLightField.
+nonisolated struct FilmIllumination: Codable, Equatable, Sendable {
+    private(set) var position: Float
+    private(set) var bandWeight: Float
+
+    /// Keep a continuous prior even when CCT and Duv give conflicting
+    /// hints. Only local evidence can reach the narrowest RGB emitters.
+    var family: Float { min(2.5, bandWeight * (2 + 3 * bandWeight)) }
+
+    /// The file workbench has no live illuminant. Use the daylight prior
+    /// without applying a white-balance change to the imported positive.
+    static let daylight = FilmIllumination(kelvin: 5500, duv: nil)
+
+    init(kelvin: Float, duv: Float?) {
+        // Match the offline A, 4000 K, D55 and D75 planes in mireds.
+        let k = min(7500, max(2856, kelvin))
+        let (index, cool, warm): (Float, Float, Float) = switch k {
+        case ..<4000: (0, 4000, 2856)
+        case ..<5500: (1, 5500, 4000)
+        default: (2, 7500, 5500)
+        }
+        position = index + (1 / warm - 1 / k) / (1 / warm - 1 / cool)
+        // A white point cannot identify a lamp spectrum. Keep several
+        // families plausible and increase the weight of banded sources
+        // smoothly with distance from the blackbody/daylight locus.
+        let locus = 0.0032 * min(1, max(0, position - 1))
+        bandWeight = min(0.86, 0.14 + abs((duv ?? locus) - locus) / 0.009)
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        position = try values.decode(Float.self, forKey: .position)
+        bandWeight = try values.decode(Float.self, forKey: .bandWeight)
+        guard (0...3).contains(position), (0...1).contains(bandWeight) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                    debugDescription: "Invalid spectral light coordinates"))
+        }
+    }
+
+    mutating func follow(_ observation: Self, elapsed: TimeInterval) {
+        // Filter the prior, not scene light or the exposure controls.
+        // Use elapsed time so dropping finder frames never slows adaptation.
+        let weight = Float(1 - exp(-max(0, elapsed) / 0.18))
+        position += weight * (observation.position - position)
+        bandWeight += weight * (observation.bandWeight - bandWeight)
+    }
+}
+
 /// A shutter press owns its choices, even after switching lenses, stocks or workspaces.
 nonisolated struct PhotoRecipe: Equatable, Codable, Sendable {
     // A retry can outlive an app update. Version the processing independently
     // of the camera signal so old negatives and their frame edges stay paired.
-    enum Process: Int, Codable, Sendable { case original = 1, layered = 2, densityGrain = 3 }
+    enum Process: Int, Codable, Sendable {
+        case original = 1, layered = 2, densityGrain = 3, spectral = 4
+
+        var usesDensityGrain: Bool { self == .densityGrain || self == .spectral }
+    }
+
+    /// Older spectral photographs use the original unregistered curves.
+    /// Keep this separate from the V4 colour space and grain coordinate system.
+    enum Registration: Int, Codable, Sendable { case dataSheet = 1 }
 
     /// Absent for Auto, the negative workbench and pending pre-Pro photos.
     /// A clear lens in Pro still exposes daylight stocks at their own balance.
@@ -233,26 +299,59 @@ nonisolated struct PhotoRecipe: Equatable, Codable, Sendable {
     var seed: UInt32
     var signal: CameraSignal = .photo
     var whiteBalanceKelvin: Float = 5200
+    var whitePoint: CameraWhitePoint?
+    // A missing key marks an original V4 job. Preserve its single-spectrum
+    // projection instead of reinterpreting its recorded camera white point.
+    var spectralLight: FilmIllumination? = .daylight
+    // Absence preserves the previous global-only V4 model. A new shot
+    // without a usable spatial estimate still uses the new spectral priors.
+    var lightField: FilmLightField? = .uniform
     static let tintRange = -100...100
     var tint: Int = 0
     var sharedAspect: CGFloat?
     // Physical RAW capture stays at native zoom. Save the crop with the
     // exposure so retries and previews reproduce it without altering the DNG.
     var cropZoom: CGFloat = 1
-    var process: Process = .densityGrain
+    var process: Process = .spectral
     var pro: Pro?
     var edgePosition: FilmEdgePosition = .automatic
     var edgeWidth: FilmEdgeWidth = .slim
+    var lut: CameraLUT?
+    var filmExposure: FilmExposure?
     // Captured before filters and film. Missing for old jobs, stock previews
     // and the negative workbench, which have no corresponding live reference.
     var finderLight: CameraExposureReference?
+    var registration: Registration? = .dataSheet
+    var observer: CameraObserver?
 
-    /// Only GOLD transports light and inhibition spatially in emulsion coordinates.
-    var hasLayerExposure: Bool { stock == .gold200 && process != .original }
+    var observerID: UUID? {
+        guard process == .spectral, registration == .dataSheet, sceneLUT == nil,
+              let observer, observer.stocks.contains(stock) else { return nil }
+        return observer.id
+    }
+
+    var usesDataSheet: Bool {
+        guard process == .spectral, registration == .dataSheet else { return false }
+        switch stock {
+        case .gold200, .portra400, .fuji400, .c200, .xtra400: return true
+        default: return false
+        }
+    }
+
+    // Stock is retained in the journal for compatibility. A scene LUT is a
+    // complete alternative to film, unlike the older print-filter snapshots.
+    var sceneLUT: CameraLUT? { lut?.conversion == nil ? nil : lut }
+    var simulatedStock: FilmStock? { sceneLUT == nil ? stock : nil }
+    var look: CameraLook { sceneLUT?.look ?? .stock(stock) }
+
+    /// V2/V3 have a separate GOLD-only exposure table. Never reinterpret
+    /// those saved coordinates as the V4 scene-linear exposure model.
+    var hasLegacyGoldLayers: Bool { stock == .gold200 && (process == .layered || process == .densityGrain) }
 
     /// Auto leaves daylight films balanced by the camera. A single neutral
     /// bracket suffices for them and for a silver image at every temperature.
-    var variesWithIlluminant: Bool { stock.balanceKelvin != nil && (pro != nil || stock == .cine800t) }
+    var variesWithIlluminant: Bool { simulatedStock?.balanceKelvin != nil && (pro != nil || stock == .cine800t) }
+    var illuminantOffset: Float { process == .spectral && variesWithIlluminant ? whitePoint?.duv ?? 0 : 0 }
 
     /// Allow for the extra film area and the optional full-frame album copy.
     /// The original in Application Support is budgeted separately.
@@ -288,10 +387,17 @@ nonisolated extension PhotoRecipe {
         sharedAspect = try values.decodeIfPresent(CGFloat.self, forKey: .sharedAspect)
         cropZoom = try values.decodeIfPresent(CGFloat.self, forKey: .cropZoom) ?? 1
         process = try values.decodeIfPresent(Process.self, forKey: .process) ?? .original
+        whitePoint = try values.decodeIfPresent(CameraWhitePoint.self, forKey: .whitePoint)
+        spectralLight = try values.decodeIfPresent(FilmIllumination.self, forKey: .spectralLight)
+        lightField = try values.decodeIfPresent(FilmLightField.self, forKey: .lightField)
         pro = try values.decodeIfPresent(Pro.self, forKey: .pro)
         edgePosition = try values.decodeIfPresent(FilmEdgePosition.self, forKey: .edgePosition) ?? .automatic
         edgeWidth = try values.decodeIfPresent(FilmEdgeWidth.self, forKey: .edgeWidth) ?? .full
+        lut = try values.decodeIfPresent(CameraLUT.self, forKey: .lut)
+        filmExposure = try values.decodeIfPresent(FilmExposure.self, forKey: .filmExposure)
         finderLight = try values.decodeIfPresent(CameraExposureReference.self, forKey: .finderLight)
+        registration = try values.decodeIfPresent(Registration.self, forKey: .registration)
+        observer = try values.decodeIfPresent(CameraObserver.self, forKey: .observer)
         if values.contains(.signal) {
             signal = try values.decode(CameraSignal.self, forKey: .signal)
         } else {
@@ -304,7 +410,7 @@ nonisolated extension PhotoRecipe {
 nonisolated struct CameraShot: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let date: Date
-    let recipe: PhotoRecipe
+    private(set) var recipe: PhotoRecipe
     let position: RollPosition
     // A pre-budget journal can still resume with its original recipe and ID.
     var estimatedAlbumBytes: Int64?
@@ -315,6 +421,15 @@ nonisolated struct CameraShot: Codable, Identifiable, Equatable, Sendable {
     // a later project selection, even if delivery takes several launches.
     var projectID: UUID?
     var albumProjectID: UUID { projectID ?? CameraProject.standard.id }
+
+    // The delivery receipt retains the encoded files. Recovery can find the
+    // framed print even if the app stopped before making its local review.
+    var printName: String { "\(recipe.look.id)-\(position.roll)-\(position.frame)" }
+
+    mutating func registerExposure(_ exposure: CameraExposureReference, observer: CameraObserver?) {
+        recipe.finderLight = exposure
+        recipe.observer = observer
+    }
 }
 
 nonisolated enum CameraPhotoError: Error, Equatable {

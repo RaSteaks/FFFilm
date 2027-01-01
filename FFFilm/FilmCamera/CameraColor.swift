@@ -5,8 +5,8 @@ import ImageIO
 import simd
 import UniformTypeIdentifiers
 
-/// Inputs keep their capture metadata but converge on linear Apple Gamut
-/// before exposure, spatial effects and the stock-specific lookup.
+/// V4 uses extended linear BT.2020 (D65) from input decoding through scan
+/// balancing. Only archived recipes use the scaled Apple Gamut coordinates.
 nonisolated enum CameraColor {
     static let working = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020)!
     static let display = CGColorSpace(name: CGColorSpace.displayP3)!
@@ -100,6 +100,9 @@ nonisolated enum CameraColor {
     private static let appleToCones = cones * appleToXYZ
     private static let conesToApple = appleToCones.inverse
     static let rec2020ToApple = appleToXYZ.inverse * rec2020ToXYZ
+    private static let appleTo2020 = rec2020ToApple.inverse
+    private static let workingToCones = cones * rec2020ToXYZ
+    private static let conesToWorking = workingToCones.inverse
 
     // The offline 400TX approximation is a single exposure driven by Y.
     // Project before applying Log so both the silver curve and its grain
@@ -113,15 +116,54 @@ nonisolated enum CameraColor {
         ])
     }
 
-    /// Krystek's Planckian locus in CIE 1960 u,v, converted to XYZ with Y = 1.
-    /// The camera's CCT approximates one illuminant, not a measured spectrum.
-    private static func white(_ t: Double) -> SIMD3<Double> {
+    /// Krystek's Planckian locus in CIE 1960 u,v.
+    static func locus(_ t: Double) -> SIMD2<Double> {
         let square = t * t
         let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * square)
             / (1 + 8.42420235e-4 * t + 7.08145163e-7 * square)
         let v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * square)
             / (1 - 2.89741816e-5 * t + 1.61456053e-7 * square)
-        return cones * SIMD3(1.5 * u / v, 1, (4 - u) / (2 * v) - 5)
+        return SIMD2(u, v)
+    }
+
+    private static func normal(_ t: Double) -> SIMD2<Double> {
+        let tangent = locus(t + 1) - locus(t - 1)
+        return simd_normalize(SIMD2(tangent.y, -tangent.x))
+    }
+
+    /// Local signed distance from the measured white to the blackbody
+    /// locus. A device tint unit is not a CIE unit. Bound the extrapolation
+    /// for mixed light to the same range sampled by the calibration charts.
+    static func duv(x: Float, y: Float, kelvin: Float) -> Float? {
+        guard x > 0, y > 0, x + y < 1, kelvins.contains(kelvin) else { return nil }
+        let uv = SIMD2(4 * Double(x), 6 * Double(y)) / Double(3 - 2 * x + 12 * y)
+        let t = Double(kelvin)
+        let delta = simd_dot(uv - locus(t), normal(t))
+        return Float(min(0.03, max(-0.03, delta)))
+    }
+
+    /// Unit-Y scene illuminant. The camera has already applied its own AWB.
+    static func whiteXYZ(_ t: Double, duv: Float = 0) -> SIMD3<Double> {
+        let point = duv == 0 ? locus(t) : locus(t) + normal(t) * Double(duv)
+        let u = point.x, v = point.y
+        // The rectangular chart includes extreme warm/green corners beyond
+        // the XYZ simplex. Constrain the illuminant only, never scene RGB.
+        return SIMD3(1.5 * u / v, 1, max(0, (4 - u) / (2 * v) - 5))
+    }
+
+    private static func white(_ t: Double, duv: Float = 0) -> SIMD3<Double> {
+        cones * whiteXYZ(t, duv: duv)
+    }
+
+    /// Core Image handles the DNG decoder's as-shot white, black level,
+    /// camera matrices and embedded ICC profiles. Never apply these twice.
+    /// Legacy video originals need an explicit inverse transfer before
+    /// any resize. Preserve signed primaries and light above diffuse white.
+    static func filmInput(_ image: CIImage, recipe: PhotoRecipe) -> CIImage {
+        guard recipe.process == .spectral else { return appleLight(image, signal: recipe.signal) }
+        guard recipe.signal.isVideo else { return image }
+        let light = normalizedLight(image, signal: recipe.signal)
+        return transform(light, basis: recipe.signal == .appleLog2 ? appleTo2020 : matrix_identity_double3x3, scale: 12)
     }
 
     /// Stock-independent, signed linear Apple Gamut in units of 1/12.
@@ -132,59 +174,81 @@ nonisolated enum CameraColor {
         return signal == .appleLog2 ? light : transform(light, basis: rec2020ToApple, scale: 1)
     }
 
+    /// Apple Log 2 has the original transfer curve but different primaries.
+    /// The LUT kernel consumes unscaled light, unlike the archived film grid.
+    static func appleGamutLight(_ image: CIImage) -> CIImage {
+        transform(image, basis: rec2020ToApple, scale: 1)
+    }
+
     private static let kelvins: ClosedRange<Float> = 2000...10000
     private static let scanStep: Float = 100
     static let scanTemperatures = Array(stride(from: kelvins.lowerBound, through: kelvins.upperBound, by: scanStep))
+    static let scanOffsets: [Float] = (-3...3).map { Float($0) / 100 }
 
     /// The device keeps AWB running. Restore its estimated cast relative to
     /// the film, then apply a fixed glass conversion even under other lights.
     /// Use the same locus for both so 80A at 3200 K cancels daylight mismatch.
-    private static func exposureMatrix(_ recipe: PhotoRecipe) -> simd_double3x3? {
+    private static func exposureMatrix(_ recipe: PhotoRecipe, duv: Float) -> simd_double3x3? {
         let kelvin = Double(max(kelvins.lowerBound, min(kelvins.upperBound, recipe.whiteBalanceKelvin)))
         var response = SIMD3<Double>(repeating: 1)
-        // Auto and archived recipes retain the original 800T-only adaptation.
+        // Daylight Auto retains the device AWB. Pro also models the scene
+        // illuminant on daylight stocks, even with clear glass.
         if recipe.variesWithIlluminant, let balance = recipe.stock.balanceKelvin,
-           kelvin != Double(balance) {
-            response = white(kelvin) / white(Double(balance))
+           kelvin != Double(balance) || duv != 0 {
+            response = white(kelvin, duv: duv) / white(Double(balance))
         }
         if let filter = recipe.pro?.filter, let conversion = filter.conversion {
             response *= white(Double(conversion.to)) / white(Double(conversion.from))
             response *= exp2(-filter.stopLoss)
         }
         if response == SIMD3<Double>(repeating: 1) { return nil }
+        if recipe.process == .spectral {
+            return conesToWorking * simd_double3x3(diagonal: response) * workingToCones
+        }
         return conesToApple * simd_double3x3(diagonal: response) * appleToCones
     }
 
     /// Half a stop of green relative to red and blue at either endpoint.
     /// Keep a neutral card's incident Y fixed before the glass and emulsion.
-    private static func tintGains(_ tint: Int) -> SIMD3<Double> {
+    private static func tintGains(_ tint: Int, process: PhotoRecipe.Process) -> SIMD3<Double> {
         let gains = SIMD3(1, exp2(-Double(tint) / 200), 1)
-        return gains / simd_dot(appleToXYZ.transpose[1], gains)
+        let basis = process == .spectral ? rec2020ToXYZ : appleToXYZ
+        return gains / simd_dot(basis.transpose[1], gains)
+    }
+
+    /// The adaptive exposure kernel needs the unfiltered incident colour as
+    /// well as the light after the glass. Combine the linear operations on
+    /// the CPU and keep neutral transmission separate from chromaticity.
+    static func incidentTransform(_ recipe: PhotoRecipe) -> (basis: simd_double3x3?, transmission: Double) {
+        var basis = exposureMatrix(recipe, duv: recipe.illuminantOffset)
+        if recipe.tint != 0 {
+            let trim = simd_double3x3(diagonal: tintGains(recipe.tint, process: recipe.process))
+            basis = basis.map { $0 * trim } ?? trim
+        }
+        let loss = recipe.sceneLUT == nil ? recipe.filmExposure?.loss : recipe.filmExposure?.opticalLoss
+        let transmission = (recipe.pro?.nd.transmission ?? 1) * exp2(-(loss ?? 0))
+        return (basis, transmission)
     }
 
     static func adaptedLight(_ light: CIImage, recipe: PhotoRecipe) -> CIImage {
-        var basis = exposureMatrix(recipe)
-        if recipe.tint != 0 {
-            let trim = simd_double3x3(diagonal: tintGains(recipe.tint))
-            basis = basis.map { $0 * trim } ?? trim
-        }
+        let (basis, transmission) = incidentTransform(recipe)
         let adapted = basis.map { transform(light, basis: $0, scale: 1) } ?? light
-        guard let nd = recipe.pro?.nd, nd != .clear else { return adapted }
+        guard transmission != 1 else { return adapted }
         // Core Image can fuse CIExposureAdjust into the gamut matrix and
         // discard small cross-channel terms at ND64. A linear polynomial
         // keeps neutral attenuation separate without a full-size intermediate.
-        let scale = CIVector(x: 0, y: CGFloat(nd.transmission), z: 0, w: 0)
+        let scale = CIVector(x: 0, y: CGFloat(transmission), z: 0, w: 0)
         return adapted.applyingFilter("CIColorPolynomial", parameters: [
             "inputRedCoefficients": scale, "inputGreenCoefficients": scale, "inputBlueCoefficients": scale
         ])
     }
 
     /// Column zero is the film's reference illuminant. The rest span the
-    /// camera's CCT range. Scan calibration uses an untrimmed card so it
+    /// camera's CCT and Duv range. Scan calibration uses an untrimmed card so it
     /// cannot cancel the user's choice. The histogram measures the actual trim.
     static func scanReferences(_ recipe: PhotoRecipe, stops: [Float] = [0], tint: Int = 0) -> CIImage {
-        let gains = tint == 0 ? SIMD3<Double>(repeating: 1) : tintGains(tint)
-        let gray = gains * (0.18 / 12 * (recipe.pro?.nd.transmission ?? 1))
+        let gains = tint == 0 ? SIMD3<Double>(repeating: 1) : tintGains(tint, process: recipe.process)
+        let gray = gains * ((recipe.process == .spectral ? 0.18 : 0.18 / 12) * (recipe.pro?.nd.transmission ?? 1))
         let reference = gray * exp2(-(recipe.pro?.filter.stopLoss ?? 0))
         var row = [reference]
         var sample = recipe
@@ -192,10 +256,13 @@ nonisolated enum CameraColor {
         // chart. Pro still needs its glass, including on monochrome film.
         if recipe.pro != nil || recipe.variesWithIlluminant {
             let illuminants = recipe.variesWithIlluminant ? scanTemperatures : [recipe.whiteBalanceKelvin]
-            for kelvin in illuminants {
-                sample.whiteBalanceKelvin = kelvin
-                let basis = exposureMatrix(sample) ?? matrix_identity_double3x3
-                row.append(basis * gray)
+            let offsets = recipe.process == .spectral && recipe.variesWithIlluminant ? scanOffsets : [0]
+            for duv in offsets {
+                for kelvin in illuminants {
+                    sample.whiteBalanceKelvin = kelvin
+                    let basis = exposureMatrix(sample, duv: duv) ?? matrix_identity_double3x3
+                    row.append(basis * gray)
+                }
             }
         }
         let cards = stops.flatMap { ev in
@@ -207,27 +274,50 @@ nonisolated enum CameraColor {
                        size: CGSize(width: row.count, height: stops.count), format: .RGBAf, colorSpace: nil)
     }
 
-    /// The scan chart has a reference patch in column zero. The compact
-    /// auto-exposure table only contains the illuminant samples.
-    static func scanPosition(_ kelvin: Float, columns: Int, firstColumn: Int = 1) -> (lower: Int, upper: Int, fraction: Float) {
-        let position = Float(firstColumn) + (kelvin - kelvins.lowerBound) / scanStep
-        let index = min(Float(columns - 1), max(Float(firstColumn), position))
-        let lower = Int(index)
-        return (lower, min(lower + 1, columns - 1), index - Float(lower))
+    /// Interpolate along temperature, then across Duv. A chart's first
+    /// patch is the reference white, whereas Auto stores only the samples.
+    /// The one-row path preserves the exact V1–V3 interpolation order.
+    struct ScanPosition {
+        let lower, upper, next: Int
+        let fraction, blend: Float
+
+        init(_ kelvin: Float, duv: Float, columns: Int, first: Int = 1) {
+            let count = min(scanTemperatures.count, columns - first)
+            let rows = (columns - first) / count
+            let y = min(Float(rows - 1), max(0, duv * 100 + Float(rows / 2)))
+            let base = first + Int(y) * count
+            // Include the reference column before rounding, as in archived
+            // scans. Keep its index independent of the Duv row.
+            let x = min(Float(first + count - 1), max(Float(first),
+                        Float(first) + (kelvin - kelvins.lowerBound) / scanStep))
+            lower = base + Int(x) - first
+            upper = min(lower + 1, base + count - 1)
+            fraction = x - Float(Int(x))
+            blend = y - Float(Int(y))
+            next = blend > 0 ? count : 0
+        }
+
+        func sample(_ values: [SIMD4<Float>], base: Int = 0) -> SIMD4<Float> {
+            func row(_ offset: Int) -> SIMD4<Float> {
+                let start = values[offset + lower]
+                return start + (values[offset + upper] - start) * fraction
+            }
+            let a = row(base)
+            return next == 0 ? a : a + (row(base + next) - a) * blend
+        }
     }
 
-    static func scanGain(samples: [SIMD4<Float>], kelvin: Float) -> SIMD4<Float> {
-        let position = scanPosition(kelvin, columns: samples.count)
-        let start = samples[position.lower], end = samples[position.upper]
-        let measured = start + (end - start) * position.fraction
+    static func scanGain(samples: [SIMD4<Float>], recipe: PhotoRecipe) -> SIMD4<Float> {
+        let measured = ScanPosition(recipe.whiteBalanceKelvin, duv: recipe.illuminantOffset,
+                                    columns: samples.count).sample(samples)
         // Limit the correction to ±2 stops, especially near a slide's toe.
         let floor = SIMD4<Float>(repeating: 0.0001)
         return simd_clamp(simd_max(samples[0], floor) / simd_max(measured, floor),
                           SIMD4<Float>(repeating: 0.25), SIMD4<Float>(repeating: 4))
     }
 
-    static func correctedScan(_ image: CIImage, samples: [SIMD4<Float>], kelvin: Float) -> CIImage {
-        let gain = scanGain(samples: samples, kelvin: kelvin)
+    static func correctedScan(_ image: CIImage, samples: [SIMD4<Float>], recipe: PhotoRecipe) -> CIImage {
+        let gain = scanGain(samples: samples, recipe: recipe)
         let diagonal = SIMD3(Double(gain.x), Double(gain.y), Double(gain.z))
         return transform(image, basis: simd_double3x3(diagonal: diagonal), scale: 1)
     }
@@ -343,27 +433,43 @@ nonisolated enum CameraColor {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    static func source(_ url: URL, signal: CameraSignal, sampleLongEdge: CGFloat? = nil) -> CIImage? {
+    /// Measurement and output must use the identical RAW decoder. Disable
+    /// the file's variable baseline only when replacing it with a measured
+    /// scale. The as-shot white and camera colour calibration remain intact.
+    static func rawLight(_ raw: CIRAWFilter, sampleLongEdge: CGFloat?, linearEV: Float?) -> CIImage? {
+        if let sampleLongEdge {
+            raw.scaleFactor = Float(min(1, sampleLongEdge / max(raw.nativeSize.width, raw.nativeSize.height)))
+        }
+        if linearEV != nil {
+            raw.baselineExposure = 0
+            raw.exposure = 0
+            // A file-dependent shadow subtraction breaks stop spacing even
+            // with the global tone curve disabled. The sensor black level
+            // is still handled by the DNG decoder.
+            raw.shadowBias = 0
+        }
+        raw.boostAmount = 0
+        raw.isGamutMappingEnabled = false
+        raw.extendedDynamicRangeAmount = 1
+        if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+        if raw.isSharpnessSupported { raw.sharpnessAmount = 0 }
+        if raw.isContrastSupported { raw.contrastAmount = 0 }
+        if raw.isDetailSupported { raw.detailAmount = 0 }
+        if raw.isLuminanceNoiseReductionSupported { raw.luminanceNoiseReductionAmount = 0 }
+        if raw.isColorNoiseReductionSupported { raw.colorNoiseReductionAmount = 0 }
+        guard var image = raw.outputImage else { return nil }
+        if let linearEV, linearEV != 0 {
+            // One multiplier for shadows, middle grey and super-white light.
+            image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: linearEV])
+        }
+        return image.settingProperties(raw.properties)
+    }
+
+    static func source(_ url: URL, signal: CameraSignal, sampleLongEdge: CGFloat? = nil,
+                       linearEV: Float? = nil) -> CIImage? {
         if signal.isRAW {
-            // Decode the full DNG, never its embedded JPEG. Keep the camera's
-            // as-shot white balance, baseline exposure and orientation. The
-            // film model owns contrast and the highlight roll-off.
             guard let raw = CIRAWFilter(imageURL: url) else { return nil }
-            if let sampleLongEdge {
-                // The exposure probe uses the same decoder and baseline as
-                // the full print, without materializing a second 48 MP image.
-                raw.scaleFactor = Float(min(1, sampleLongEdge / max(raw.nativeSize.width, raw.nativeSize.height)))
-            }
-            raw.boostAmount = 0
-            raw.isGamutMappingEnabled = false
-            raw.extendedDynamicRangeAmount = 1
-            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
-            if raw.isSharpnessSupported { raw.sharpnessAmount = 0 }
-            if raw.isContrastSupported { raw.contrastAmount = 0 }
-            if raw.isDetailSupported { raw.detailAmount = 0 }
-            if raw.isLuminanceNoiseReductionSupported { raw.luminanceNoiseReductionAmount = 0 }
-            if raw.isColorNoiseReductionSupported { raw.colorNoiseReductionAmount = 0 }
-            return raw.outputImage?.settingProperties(raw.properties)
+            return rawLight(raw, sampleLongEdge: sampleLongEdge, linearEV: linearEV)
         }
         if let sampleLongEdge, signal == .photo {
             guard let bitmap = thumbnail(url, longEdge: Int(sampleLongEdge)) else { return nil }

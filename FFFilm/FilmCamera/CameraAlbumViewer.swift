@@ -5,11 +5,13 @@ import SwiftUI
 /// right. Only the page in view and its two neighbours hold 2048 px images.
 struct CameraAlbumViewer: View {
     let delivery: CameraDelivery
-    let film: FilmStock?
+    let film: String?
     @State private var current: UUID?
     @State private var images: [UUID: CGImage] = [:]
     @State private var missing: Set<UUID> = []
     @State private var chrome = true
+    @State private var zoomed = false
+    @State private var zoomTarget = CameraAlbumZoomTarget()
     @State private var removing: CameraAlbumPhoto?
     @State private var removalFailed = false
     private let start: UUID
@@ -17,7 +19,7 @@ struct CameraAlbumViewer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
-    init(delivery: CameraDelivery, film: FilmStock?, start: UUID) {
+    init(delivery: CameraDelivery, film: String?, start: UUID) {
         self.delivery = delivery
         self.film = film
         self.start = start
@@ -27,7 +29,7 @@ struct CameraAlbumViewer: View {
     /// Live, so a save that finishes meanwhile joins the pages without moving the one in view.
     private var photos: [CameraAlbumPhoto] {
         guard let film else { return delivery.album }
-        return delivery.album.filter { $0.stock == film }
+        return delivery.album.filter { $0.look.id == film }
     }
 
     var body: some View {
@@ -99,13 +101,10 @@ struct CameraAlbumViewer: View {
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $current)
             .scrollIndicators(.hidden)
+            .scrollDisabled(zoomed)
+            .onChange(of: current) { zoomed = false }
             // The initial position is not always applied to a lazy stack on its first layout.
             .onAppear { proxy.scrollTo(current ?? start) }
-            .onTapGesture {
-                // The details carry the only buttons VoiceOver could lose.
-                guard !voiceOver else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { chrome.toggle() }
-            }
             // One adjustable element: swipe up or down for the next or previous photo.
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(verbatim: index.map { photos[$0].albumSpoken } ?? ""))
@@ -120,6 +119,14 @@ struct CameraAlbumViewer: View {
                 @unknown default: break
                 }
             }
+            .accessibilityActions {
+                if let current, images[current] != nil {
+                    Button("negative.zoomIn") { _ = zoomTarget.view?.zoomIn() }
+                    if zoomed {
+                        Button("negative.resetZoom") { _ = zoomTarget.view?.resetZoom() }
+                    }
+                }
+            }
             .accessibilityIdentifier("camera-album-viewer")
         }
     }
@@ -127,9 +134,15 @@ struct CameraAlbumViewer: View {
     /// The thumbnail from the grid stands in while the full size renders.
     private func page(_ photo: CameraAlbumPhoto) -> some View {
         let full = images[photo.id]
+        let image = full ?? CameraAlbumThumbnails.cached(photo)
         return ZStack {
-            if let image = full ?? CameraAlbumThumbnails.cached(photo) {
+            if current == photo.id, let image {
+                // Only the selected page owns a viewport. Returning to a photo starts at fit.
+                CameraAlbumImage(image: image, zoomed: $zoomed, target: zoomTarget, tapped: toggleChrome)
+            } else if let image {
                 Image(decorative: image, scale: 1).resizable().scaledToFit()
+            } else {
+                Color.clear.contentShape(Rectangle()).onTapGesture(perform: toggleChrome)
             }
             if full == nil {
                 if missing.contains(photo.id) {
@@ -137,12 +150,19 @@ struct CameraAlbumViewer: View {
                         .font(.footnote).foregroundStyle(Palette.muted)
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(.black.opacity(0.7), in: Capsule())
+                        .allowsHitTesting(false)
                 } else {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(.white).allowsHitTesting(false)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func toggleChrome() {
+        // The details carry the only buttons VoiceOver could lose.
+        guard !voiceOver else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { chrome.toggle() }
     }
 
     private func details(_ photos: [CameraAlbumPhoto], index: Int) -> some View {
@@ -209,6 +229,40 @@ struct CameraAlbumViewer: View {
             guard !Task.isCancelled, current == id else { return }
             if let image { images[photo.id] = image } else { missing.insert(photo.id) }
         }
+    }
+}
+
+/// The pager owns the VoiceOver actions. Forward them to the current page
+/// without retaining the previous page's image or exposing its negative-preview label.
+private final class CameraAlbumZoomTarget {
+    weak var view: NegativeZoomView?
+}
+
+/// Use the same native inspection gestures and viewport restoration as the negative preview.
+private struct CameraAlbumImage: UIViewRepresentable {
+    let image: CGImage
+    @Binding var zoomed: Bool
+    let target: CameraAlbumZoomTarget
+    let tapped: () -> Void
+
+    func makeUIView(context: Context) -> NegativeZoomView {
+        let view = NegativeZoomView()
+        // The pager exposes the photo and its position as one adjustable element.
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        view.accessibilityLabel = nil
+        return view
+    }
+
+    func updateUIView(_ view: NegativeZoomView, context: Context) {
+        target.view = view
+        view.viewportTapped = tapped
+        view.zoomChanged = { enlarged in
+            if zoomed != enlarged { zoomed = enlarged }
+        }
+        // At fit, leave one-finger swipes to the pager while keeping pinch available.
+        view.panGestureRecognizer.minimumNumberOfTouches = zoomed ? 1 : 2
+        view.setImage(image, sourceURL: nil, sampling: false, point: .zero)
     }
 }
 #endif

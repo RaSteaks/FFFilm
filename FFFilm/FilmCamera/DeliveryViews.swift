@@ -8,7 +8,7 @@ extension RollPosition {
 }
 
 extension CameraShot {
-    var title: String { recipe.stock.name + " · " + position.label }
+    var title: String { recipe.look.name + " · " + position.label }
 
     /// Roll and frame numbers repeat across projects. Identify the owner of
     /// the staged shot even when recovery is opened from a different album.
@@ -33,7 +33,7 @@ extension CameraShot {
         return names.formatted(.list(type: .and).locale(AppLanguagePreference.shared.language.locale))
     }
 
-    var spoken: String { recipe.stock.name + ", " + position.spoken }
+    var spoken: String { recipe.look.name + ", " + position.spoken }
 }
 
 private extension CameraDelivery.Issue {
@@ -187,7 +187,7 @@ nonisolated struct CameraOriginalDocument: FileDocument {
         self.bytes = bytes
         let suffix = (shot.recipe.signal.originalName as NSString).pathExtension
         contentType = UTType(filenameExtension: suffix) ?? .image
-        name = "\(shot.recipe.stock.rawValue)-\(shot.position.roll)-\(shot.position.frame).\(suffix)"
+        name = "\(shot.recipe.look.id)-\(shot.position.roll)-\(shot.position.frame).\(suffix)"
     }
 
     init(configuration: ReadConfiguration) throws {
@@ -223,7 +223,11 @@ struct DeliveryReview: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    ForEach(shots) { shot in entry(shot, delivery.issue(for: shot)) }
+                    ForEach(shots) { shot in
+                        entry(shot, delivery.issue(for: shot))
+                            .onAppear { delivery.beginReview(shot.id) }
+                            .onDisappear { delivery.endReview(shot.id) }
+                    }
                 }
                 .padding(14)
                 .frame(maxWidth: 560).frame(maxWidth: .infinity)

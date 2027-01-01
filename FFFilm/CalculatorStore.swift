@@ -10,7 +10,7 @@ struct ShutterEditorDraft {
 
 private enum ResetUndoSnapshot {
     // Each reset owns only the state it changes, including the persisted value it replaces.
-    case rate(settings: CaptureSettings, defaultCameraMemory: CameraSettingsMemory?, requestedFps: Double?, durationDraft: String?)
+    case rate(settings: CaptureSettings, defaultCameraMemory: CameraSettingsMemory?, requested: SensorCadence?, durationDraft: String?)
     case shutter(settings: ShutterSettings, rememberedSettings: ShutterSettings, editor: ShutterEditorDraft)
 }
 
@@ -130,8 +130,9 @@ final class CalculatorStore {
         if let warning = destinationWarning(requiredGb: required, unit: unit) { line += "\n" + warning }
         return line
     }
-    private(set) var requestedCaptureFps: Double?
-    var needsCadenceReview: Bool { requestedCaptureFps != nil }
+    private var requestedCadence: SensorCadence?
+    var requestedCaptureFps: Double? { requestedCadence?.fps }
+    var needsCadenceReview: Bool { requestedCadence != nil }
     var canShareRecording: Bool {
         summary.activeDay.archivedUnit == nil && calculation.hasEstimate && !needsCadenceReview
             && (recordingTask == .runtime || !durationDraftPending) && backupPlan != nil
@@ -225,6 +226,15 @@ final class CalculatorStore {
     var availableMedia: [MediaProfile] { engine.availableMedia(for: currentCamera) }
     var availableCodecs: [CodecProfile] { engine.availableCodecs(for: settings) }
     var availableSensorFrameRates: [Double] { engine.availableSensorFrameRates(for: settings) }
+    var sensorRates: CalculatorEngine.SensorRates { engine.sensorRates(for: settings) }
+
+    func sensorFps(from draft: String) -> SensorCadence? {
+        // A Chinese hardware keyboard can send a full-width decimal point.
+        let input = draft.replacingOccurrences(of: "。", with: ".").replacingOccurrences(of: "．", with: ".")
+        guard !currentCamera.isStandaloneProRes, let fps = Self.decimalValue(input),
+              sensorRates.accepts(fps) else { return nil }
+        return SensorCadence(fps: fps, typed: true)
+    }
 
     var catalogSelection = 0
     func camera(_ camera: CameraProfile, supportsCodecNamed query: String) -> Bool {
@@ -276,6 +286,9 @@ final class CalculatorStore {
             URLQueryItem(name: "media", value: settings.mediaId),
             URLQueryItem(name: "hours", value: String(settings.shootHours)),
         ]
+        if settings.sensorCadence.typed {
+            components.queryItems?.append(URLQueryItem(name: "sensorSource", value: "typed"))
+        }
         return components.string ?? ""
     }
 
@@ -294,9 +307,11 @@ final class CalculatorStore {
               let sensor = fields["sensor"].flatMap(Double.init), sensor.isFinite, sensor > 0,
               let overdrive = fields["sensorOverdrive"].flatMap(Bool.init), let media = fields["media"],
               let hours = fields["hours"].flatMap(Double.init), CaptureSettings.shootHoursRange.contains(hours) else { return nil }
+        guard fields["sensorSource"] == nil || fields["sensorSource"] == "typed" else { return nil }
         let proposed = CaptureSettings(cameraId: camera, modeId: mode, resolutionId: resolution,
             codecId: codec, projectFps: project, sensorFps: sensor,
-            sensorOverdrive: overdrive, mediaId: media, shootHours: hours)
+            sensorOverdrive: overdrive, mediaId: media, shootHours: hours,
+            sensorFpsWasTyped: fields["sensorSource"] == "typed" ? true : nil)
         let result = engine.normalized(proposed)
         guard result == engine.migratingLegacyIdentifiers(proposed),
               engine.calculate(settings: result).hasEstimate else { return nil }
@@ -445,7 +460,11 @@ final class CalculatorStore {
     }
 
     func selectSensorFps(_ fps: Double, persisting: Bool = true) {
-        updateFormatSettings(persisting: persisting) { $0.sensorFps = fps }
+        selectSensorFps(SensorCadence(fps: fps), persisting: persisting)
+    }
+
+    func selectSensorFps(_ cadence: SensorCadence, persisting: Bool = true) {
+        updateFormatSettings(persisting: persisting) { $0.sensorCadence = cadence }
     }
 
     func persistFormatSettings() {
@@ -454,7 +473,7 @@ final class CalculatorStore {
 
     func confirmCadence() {
         guard needsCadenceReview else { return }
-        requestedCaptureFps = nil
+        requestedCadence = nil
         feedbackMessage = nil
         rememberCurrentCamera()
     }
@@ -532,8 +551,8 @@ final class CalculatorStore {
             let resetSettings = engine.normalized(.default)
             cameraMemories = Self.loadCameraMemories(defaults: defaults, catalog: catalog)
             resetUndoSnapshot = .rate(settings: settings, defaultCameraMemory: cameraMemories[resetSettings.cameraId],
-                                      requestedFps: requestedCaptureFps, durationDraft: durationDraft)
-            durationDraft = nil; requestedCaptureFps = nil
+                                      requested: requestedCadence, durationDraft: durationDraft)
+            durationDraft = nil; requestedCadence = nil
             settings = resetSettings
             rememberCurrentCamera()
         } else {
@@ -555,9 +574,9 @@ final class CalculatorStore {
             // Undoing a reset during an invalid draft also restores its last usable launch value.
             rememberedShutterSettings = remembered
             persistShutterSettings()
-        case .rate(let previous, let defaultCameraMemory, let requestedFps, let previousDraft):
+        case .rate(let previous, let defaultCameraMemory, let requested, let previousDraft):
             settings = previous
-            requestedCaptureFps = requestedFps
+            requestedCadence = requested
             durationDraft = previousDraft
             // Undo only the default camera record reset changed; keep other
             // windows' later edits to unrelated cameras.
@@ -574,7 +593,7 @@ final class CalculatorStore {
     @discardableResult
     func importShutterFrameRates(includeProject: Bool = false) -> (sensor: Double, project: Double?) {
         clearTransientState()
-        shutterSettings.sensorFps = ShutterFramePreset.recordingCadence(calculation.captureFps)
+        shutterSettings.sensorFps = settings.sensorCadence.shutterFps
         if includeProject { shutterSettings.projectFps = ShutterFramePreset.recordingCadence(settings.projectFps) }
         // A camera-only import keeps an unfinished project-rate draft intact.
         let fields: [ShutterInputField] = includeProject ? [.sensorFps, .projectFps] : [.sensorFps]
@@ -672,9 +691,9 @@ final class CalculatorStore {
         var next = settings
         // Changing a card or format is reversible until the operator confirms
         // the fallback. A deliberate FPS selection overwrites this request below.
-        if let requestedCaptureFps {
-            if currentCamera.isStandaloneProRes { next.projectFps = requestedCaptureFps }
-            else { next.sensorFps = requestedCaptureFps }
+        if let requestedCadence {
+            if currentCamera.isStandaloneProRes { next.projectFps = requestedCadence.fps }
+            else { next.sensorCadence = requestedCadence }
         }
         mutation(&next)
         commitFormatSettings(next, persisting: persisting)
@@ -686,9 +705,10 @@ final class CalculatorStore {
         // Standalone ProRes records at project cadence. Its mirrored sensor value is not a user input.
         let usesProjectCadence = engine.camera(id: normalized.cameraId).isStandaloneProRes
         let adjusted = adjustedParameters(from: proposed, to: normalized, usesProjectCadence: usesProjectCadence)
-        let requestedFps = usesProjectCadence ? proposed.projectFps : proposed.sensorFps
-        let effectiveFps = usesProjectCadence ? normalized.projectFps : normalized.sensorFps
-        requestedCaptureFps = abs(requestedFps - effectiveFps) > 1 ? requestedFps : nil
+        let requested = usesProjectCadence ? SensorCadence(fps: proposed.projectFps) : proposed.sensorCadence
+        let requestedFps = requested.fps
+        let effectiveFps = normalized.sensorFps
+        requestedCadence = abs(requestedFps - effectiveFps) > 1 ? requested : nil
         settings = normalized
         if !adjusted.isEmpty {
             var message = AppText.adjusted(parameters: adjusted)

@@ -34,6 +34,6 @@ extension View {
     private static func filmCameraLabel(_ snapshot: CameraWidgetSnapshot?) -> Text {
         guard let snapshot else { return Text("widget.camera.title") }
         let position = snapshot.position
-        return Text("widget.camera.accessibilityLabel \(snapshot.stock.name) \(position.roll) \(position.frame) \(RollPosition.length)")
+        return Text("widget.camera.accessibilityLabel \(snapshot.displayName) \(position.roll) \(position.frame) \(RollPosition.length)")
     }
 }

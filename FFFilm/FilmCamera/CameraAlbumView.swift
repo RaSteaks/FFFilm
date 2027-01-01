@@ -7,7 +7,7 @@ extension CameraProject {
 }
 
 extension CameraAlbumPhoto {
-    var albumTitle: String { stock.name + " · " + position.label }
+    var albumTitle: String { look.name + " · " + position.label }
 
     /// Down to the second, as on the recovery sheet, so a quick series stays apart.
     var albumTime: String {
@@ -15,7 +15,7 @@ extension CameraAlbumPhoto {
         return date.formatted(.dateTime.year().month().day().hour().minute().second().locale(locale))
     }
 
-    var albumSpoken: String { [stock.name, position.spoken, albumTime].joined(separator: ", ") }
+    var albumSpoken: String { [look.name, position.spoken, albumTime].joined(separator: ", ") }
 }
 
 enum CameraAlbumText {
@@ -134,7 +134,7 @@ struct CameraAlbumThumbnail: View {
 /// the photo pages are pushed onto it.
 struct CameraAlbumView: View {
     let delivery: CameraDelivery
-    @State private var film: FilmStock?
+    @State private var film: String?
     @State private var viewing: UUID?
     @State private var choosingProject = false
     @State private var creating = false
@@ -142,25 +142,26 @@ struct CameraAlbumView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct FilmCount: Hashable {
-        let stock: FilmStock
+        let look: CameraLook
         let count: Int
     }
 
     /// The films in this project, most recently used first, with their counts.
     private static func stocks(_ photos: [CameraAlbumPhoto]) -> [FilmCount] {
-        var order: [FilmStock] = []
-        var counts: [FilmStock: Int] = [:]
+        // A renamed LUT retains a single chip, using the latest shot's name.
+        var order: [CameraLook] = []
+        var counts: [String: Int] = [:]
         for photo in photos {
-            if counts[photo.stock] == nil { order.append(photo.stock) }
-            counts[photo.stock, default: 0] += 1
+            if counts[photo.look.id] == nil { order.append(photo.look) }
+            counts[photo.look.id, default: 0] += 1
         }
-        return order.map { FilmCount(stock: $0, count: counts[$0, default: 0]) }
+        return order.map { FilmCount(look: $0, count: counts[$0.id, default: 0]) }
     }
 
     var body: some View {
         let project = delivery.album
         let stocks = Self.stocks(project)
-        let shown = film == nil ? project : project.filter { $0.stock == film }
+        let shown = film == nil ? project : project.filter { $0.look.id == film }
         ScrollView {
             VStack(spacing: 0) {
                 CameraProjectHeader(delivery: delivery, filmCount: stocks.count,
@@ -190,7 +191,7 @@ struct CameraAlbumView: View {
         .task { await delivery.loadAlbum() }
         // A filter from the previous project would hide the new one's photos.
         .onChange(of: delivery.currentProject.id) { film = nil }
-        .onChange(of: stocks.map(\.stock)) { _, present in
+        .onChange(of: stocks.map(\.look.id)) { _, present in
             if let film, !present.contains(film) { self.film = nil }
         }
         .sensoryFeedback(.success, trigger: delivery.currentProject.id)
@@ -289,7 +290,7 @@ struct CameraAlbumView: View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 chip(nil, count: total)
-                ForEach(stocks, id: \.stock) { chip($0.stock, count: $0.count) }
+                ForEach(stocks, id: \.look.id) { chip($0.look, count: $0.count) }
             }
             .padding(.horizontal, 16).padding(.vertical, 4)
         }
@@ -301,11 +302,11 @@ struct CameraAlbumView: View {
         .accessibilityIdentifier("camera-album-filter")
     }
 
-    private func chip(_ stock: FilmStock?, count: Int) -> some View {
-        let selected = film == stock
-        return Button { film = stock } label: {
+    private func chip(_ look: CameraLook?, count: Int) -> some View {
+        let selected = film == look?.id
+        return Button { film = look?.id } label: {
             HStack(spacing: 6) {
-                Text(verbatim: stock?.name ?? AppText.key("camera.album.all"))
+                Text(verbatim: look?.name ?? AppText.key("camera.album.all"))
                 Text(verbatim: "\(count)").monospacedDigit()
                     .foregroundStyle(selected ? Palette.background.opacity(0.7) : Palette.muted)
             }
@@ -319,10 +320,10 @@ struct CameraAlbumView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(SpringPressStyle())
-        .accessibilityLabel(Text(verbatim: stock.map { $0.brand + " " + $0.name } ?? AppText.key("camera.album.all")))
+        .accessibilityLabel(Text(verbatim: look?.spoken ?? AppText.key("camera.album.all")))
         .accessibilityValue(Text(verbatim: CameraAlbumText.photos(count)))
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("camera-album-filter-" + (stock?.rawValue ?? "all"))
+        .accessibilityIdentifier("camera-album-filter-" + (look?.id ?? "all"))
     }
 }
 

@@ -29,8 +29,14 @@ def project_status_m(transmission, wavelengths):
     if (table.shape != (31, 4) or not np.array_equal(table[:, 0], np.arange(400, 701, 10))
             or not np.isfinite(weights).all() or np.any(weights < 0) or np.any(weights.sum(axis=0) <= 0)):
         raise ValueError("Invalid research Status M products")
-    indices = np.searchsorted(wavelengths, table[:, 0])
-    if np.any(indices >= len(wavelengths)) or not np.array_equal(wavelengths[indices], table[:, 0]):
+    # Some dye profiles start at 405 nm. Only a wavelength with zero
+    # response in *every* channel may be absent (400 nm in this table).
+    # Never renormalize around an unmeasured, non-zero red tail.
+    active = np.any(weights > 0, axis=1)
+    grid = table[active, 0]
+    weights = weights[active]
+    indices = np.searchsorted(wavelengths, grid)
+    if np.any(indices >= len(wavelengths)) or not np.array_equal(wavelengths[indices], grid):
         raise ValueError("Missing spectral support for the Status M estimate")
     # Products already include the measurement illuminant. Never apply the scene SPD again.
     return -np.log10(transmission[..., indices] @ (weights / weights.sum(axis=0)))

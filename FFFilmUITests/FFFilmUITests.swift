@@ -593,6 +593,17 @@ final class FFFilmUITests: XCTestCase {
         choose("Recording time", picker: "recording-task-picker", in: app)
         let runtime = control("card-runtime-output")
         XCTAssertTrue(runtime.label.contains("00:56:00"))
+        let edit = app.buttons["capture-sensor-fps-edit"].firstMatch
+        reveal(edit, in: app)
+        edit.tap()
+        let input = app.textFields["capture-sensor-fps-input"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 4))
+        input.tap()
+        input.typeText("37.5")
+        app.buttons["capture-sensor-fps-apply"].firstMatch.tap()
+        XCTAssertTrue(input.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(control("capture-sensor-fps-dial").value as? String, "37.5")
+        XCTAssertTrue(runtime.label.contains("00:35:50"), runtime.label)
         choose("75", picker: "capture-sensor-fps", in: app)
         XCTAssertTrue(runtime.label.contains("00:17:55"))
         choose("1 TB", picker: "capture-media", in: app)

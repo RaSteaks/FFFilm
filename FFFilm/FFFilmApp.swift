@@ -64,7 +64,7 @@ struct FFFilmApp: App {
             if previous == phase, phase != .background {
                 let preferences = CameraPreferences.shared
                 switch preferences.home {
-                case .camera: FilmCameraModel.prewarmMetering(for: preferences.stock)
+                case .camera: FilmCameraModel.prewarmMetering(for: preferences.simulatedStock)
                 case .tools:
                     Task.detached(priority: .userInitiated) { _ = CatalogData.bundled }
                 case nil: break

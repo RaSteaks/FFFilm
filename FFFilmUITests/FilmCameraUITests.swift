@@ -3,11 +3,11 @@ import CoreImage
 import UIKit
 import XCTest
 
-/// Only the camera sensor and system album are replaced by the simulator fixture.
+/// The fixture replaces the sensor, system album and, when requested, Files handoff.
 @MainActor
 final class FilmCameraUITests: XCTestCase {
     private func launch(denied: Bool = false, save: String? = nil, arguments: [String] = [],
-                        language: String = "en", opening url: URL? = nil) -> XCUIApplication {
+                        language: String = "en", opening url: URL? = nil, lut: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         // Override the language only for this process, without deleting the
@@ -16,6 +16,7 @@ final class FilmCameraUITests: XCTestCase {
                                 "-fffilm.app-language", language]
         app.launchArguments += arguments
         app.launchEnvironment["FFFILM_CAMERA_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["FFFILM_CAMERA_LUT"] = lut
         if denied { app.launchEnvironment["FFFILM_CAMERA_DENIED"] = "1" }
         app.launchEnvironment["FFFILM_CAMERA_SAVE"] = save
         if let url { app.open(url) } else { app.launch() }
@@ -123,11 +124,33 @@ final class FilmCameraUITests: XCTestCase {
         add(capture)
     }
 
+    private func meanColor(_ image: CIImage, context: CIContext) -> [UInt8] {
+        let average = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)])
+        var mean = [UInt8](repeating: 0, count: 4)
+        context.render(average, toBitmap: &mean, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: nil)
+        return mean
+    }
+
     func testCameraLinkReusesFinderAndReturnsToTheOriginalTool() throws {
         let link = try XCTUnwrap(URL(string: "fffilm://camera"))
         let app = launch(arguments: ["-fffilm.camera.home", "tools"], opening: link)
         ready(app, asRoot: true)
         record("Camera deep link at launch", app)
+        button("camera-back", app).tap()
+
+        // Unlike a browsing sheet, the sensor editor must keep its uncommitted draft.
+        let edit = app.buttons["capture-sensor-fps-edit"].firstMatch
+        reveal(edit, app)
+        edit.tap()
+        let fps = app.textFields["capture-sensor-fps-input"].firstMatch
+        XCTAssertTrue(fps.waitForExistence(timeout: 4))
+        fps.tap()
+        fps.typeText("37.5")
+        XCUIDevice.shared.system.open(link)
+        wait(fps, "hittable == true AND value == '37.5'")
+        app.buttons["Cancel"].firstMatch.tap()
+        ready(app)
         button("camera-back", app).tap()
         let shutter = app.tabBars.buttons["Shutter"].firstMatch
         XCTAssertTrue(shutter.waitForExistence(timeout: 5))
@@ -485,8 +508,86 @@ final class FilmCameraUITests: XCTestCase {
                 record("Pro partial metering", app)
             }
         }
+        let av = button("camera-program-Av", app)
+        av.tap()
+        wait(av, "selected == true")
+        XCTAssertTrue(app.sliders["camera-slider-bias"].waitForExistence(timeout: 4))
+        record("Av aperture priority", app)
+        button("camera-program-Tv", app).tap()
         closeTray(app)
-        XCTAssertTrue(button("camera-dial-iso", app).exists)
+        XCTAssertFalse(button("camera-dial-aperture", app).isEnabled)
+        XCTAssertTrue(button("camera-dial-shutter", app).isSelected)
+        control("camera-metering", app).tap()
+        button("camera-program-M", app).tap()
+        closeTray(app)
+        XCTAssertTrue(button("camera-dial-iso", app).isEnabled)
+    }
+
+    func testNamedFilterImportsAndAppearsInTheFilmMenu() throws {
+        let app = launch(arguments: ["-fffilm.camera.framePreview", "YES", "-fffilm.camera.edgePosition", "topBottom"],
+                         lut: "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")
+        button("camera-home-camera", app).tap()
+        ready(app)
+        control("camera-settings", app).tap()
+        let luts = element("camera-lut-settings", app)
+        reveal(luts, app)
+        luts.tap()
+        XCTAssertTrue(button("camera-lut-none", app).isSelected)
+        button("camera-lut-import", app).tap()
+        let name = app.textFields["camera-lut-name"].firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        let save = button("camera-lut-save", app)
+        XCTAssertFalse(save.isEnabled)
+        element("camera-lut-input", app).tap()
+        button("Apple Log (BT.2020)", app).tap()
+        XCTAssertFalse(save.isEnabled)
+        element("camera-lut-output", app).tap()
+        button("Rec.709", app).tap()
+        XCTAssertFalse(save.isEnabled)
+        name.tap()
+        let entered = "Blue Hour"
+        name.typeText(entered)
+        wait(save, "enabled == true")
+        XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: "fffilm://camera")))
+        wait(name, "hittable == true AND value == 'Blue Hour'")
+        record("LUT colour spaces and display name", app)
+        save.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+        // Saving the draft now releases the pending open and closes Settings.
+        ready(app)
+        control("camera-settings", app).tap()
+        reveal(luts, app)
+        luts.tap()
+        XCTAssertFalse(button("camera-lut-none", app).isSelected)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@",
+                                                       entered, "Apple Log (BT.2020) → Rec.709")).firstMatch.exists)
+        record("3D LUT library", app)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        button("camera-sheet-done", app).tap()
+        let loaded = element("camera-film-name", app)
+        wait(loaded, "label CONTAINS 'Blue Hour'")
+        closeTray(app)
+        ready(app)
+        record("Independent LUT and neutral edges", app)
+        let counter = element("camera-counter", app)
+        button("camera-shutter", app).tap()
+        wait(counter, "label CONTAINS 'frame 2 of 36'")
+        control("camera-film", app).tap()
+        let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'camera-film-lut-'")).firstMatch
+        wait(choice, "selected == true")
+        button("camera-film-cine800t", app).tap()
+        wait(loaded, "label CONTAINS '800T'")
+        wait(counter, "label CONTAINS 'frame 1 of 36'")
+        XCTAssertFalse(choice.isSelected)
+        choice.tap()
+        wait(loaded, "label CONTAINS 'Blue Hour'")
+        wait(counter, "label CONTAINS 'frame 2 of 36'")
+        record("Film and LUT choices", app)
+        button("camera-catalogue", app).tap()
+        let entry = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'camera-stock-lut-'")).firstMatch
+        reveal(entry, app)
+        XCTAssertTrue(entry.isSelected && entry.label.contains(entered))
+        record("Independent LUT in the catalogue", app)
     }
 
     func testFilmSwitchAspectRAWAndFrontLens() {
@@ -753,10 +854,7 @@ final class FilmCameraUITests: XCTestCase {
             add(attachment)
             guard let bitmap = screen.image.cgImage else { XCTFail("No screen pixels"); return }
             let image = CIImage(cgImage: bitmap, options: [.colorSpace: NSNull()])
-            let average = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)])
-            var mean = [UInt8](repeating: 0, count: 4)
-            context.render(average, toBitmap: &mean, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                           format: .RGBA8, colorSpace: nil)
+            let mean = meanColor(image, context: context)
             XCTAssertGreaterThan(Int(mean[2]) - Int(mean[0]), 4, "Missing live finder, screen mean \(mean)")
         }
         ready(app)
@@ -794,6 +892,12 @@ final class FilmCameraUITests: XCTestCase {
             // The square stands the other way round, so its rails have moved to the sides.
             wait(finder, "value CONTAINS '1:1'")
             XCTAssertLessThanOrEqual(finder.frame.maxY - finder.frame.height / 8, ruler.frame.minY + 1)
+            // The histogram lies on the rail below the photo, which is the left one of the screen.
+            let histogram = element("camera-histogram", app).frame
+            XCTAssertEqual(histogram.minX, app.frame.minX, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(histogram.maxX, finder.frame.minX + finder.frame.width / 8 + 1)
+            XCTAssertEqual(histogram.midY, finder.frame.midY, accuracy: 1)
+            XCTAssertGreaterThan(histogram.height, 200)
         } else {
             if app.frame.height < 520 { XCTAssertGreaterThan(ruler.frame.height, ruler.frame.width) }
             if app.frame.height >= 520, ruler.frame.height > ruler.frame.width {
@@ -846,8 +950,9 @@ final class FilmCameraUITests: XCTestCase {
         XCTAssertTrue(button("camera-dial-nd", app).isSelected)
     }
 
-    func testAlbumSwitchesProjectsFiltersFilmsAndPagesThroughCompletedPhotos() {
-        let app = launch(language: "zh-Hans")
+    func testAlbumSwitchesProjectsFiltersFilmsAndPagesThroughCompletedPhotos() throws {
+        let app = launch(arguments: ["-fffilm.camera.aspect", "1:1", "-fffilm.camera.framePreview", "YES",
+                                     "-fffilm.camera.edgePosition", "topBottom"], language: "zh-Hans")
         button("camera-home-camera", app).tap()
         ready(app)
         let counter = element("camera-counter", app)
@@ -886,9 +991,44 @@ final class FilmCameraUITests: XCTestCase {
         cells.element(boundBy: 0).tap()
         let viewer = element("camera-album-viewer", app)
         wait(viewer, "label CONTAINS 'ULTRAMAX'")
+        let remove = button("camera-album-remove", app)
+        // Zooming fills the dark margins with the fixture's blue field. A very short
+        // simulated pinch on iPad can block paging without appreciably enlarging the image.
+        let context = CIContext(options: [.workingColorSpace: NSNull()])
+        func blueLevel() throws -> Int {
+            let bitmap = try XCTUnwrap(viewer.screenshot().image.cgImage)
+            let image = CIImage(cgImage: bitmap, options: [.colorSpace: NSNull()])
+            return Int(meanColor(image, context: context)[2])
+        }
+        let fittedBlue = try blueLevel()
+        viewer.pinch(withScale: 6, velocity: 4)
+        record("Pinched album photo", app)
+        XCTAssertGreaterThan(try blueLevel(), fittedBlue + 15)
+        // The same swipe pans a magnified photo and pages through fitted ones.
+        viewer.swipeLeft()
+        XCTAssertTrue(viewer.label.contains("ULTRAMAX"))
+        viewer.tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 4))
+        record("Panned photo with controls hidden", app)
+        viewer.doubleTap()
+        XCTAssertFalse(remove.exists)
+        viewer.swipeLeft()
+        wait(viewer, "label CONTAINS 'GOLD 200'")
+        viewer.doubleTap()
+        viewer.swipeRight()
+        XCTAssertTrue(viewer.label.contains("GOLD 200"))
+        viewer.pinch(withScale: 0.25, velocity: -2)
+        viewer.swipeRight()
+        wait(viewer, "label CONTAINS 'ULTRAMAX'")
+        viewer.tap()
+        XCTAssertTrue(remove.waitForExistence(timeout: 4))
+        // Explicit navigation still works while zoomed and the next photo starts at fit.
+        viewer.doubleTap()
         button("camera-album-next", app).tap()
         wait(viewer, "label CONTAINS 'GOLD 200'")
         record("Full photo with film and frame number", app)
+        viewer.swipeRight()
+        wait(viewer, "label CONTAINS 'ULTRAMAX'")
         app.navigationBars.buttons.firstMatch.tap()
 
         gold.tap()

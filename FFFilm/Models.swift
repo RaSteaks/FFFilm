@@ -157,6 +157,15 @@ enum FrameRateNotch {
     }
 }
 
+/// A nominal catalog label such as 23.976 and the same digits entered
+/// by the operator have different meanings when handed to Shutter.
+struct SensorCadence: Hashable {
+    let fps: Double
+    var typed = false
+
+    var shutterFps: Double { typed ? fps : ShutterFramePreset.recordingCadence(fps) }
+}
+
 struct CaptureSettings: Codable, Equatable, Hashable {
     var cameraId: String
     var modeId: String
@@ -167,6 +176,17 @@ struct CaptureSettings: Codable, Equatable, Hashable {
     var sensorOverdrive: Bool
     var mediaId: String
     var shootHours: Double
+    // Older camera memories and summary rows contain only the numeric
+    // value. An absent flag preserves the original catalog interpretation.
+    var sensorFpsWasTyped: Bool?
+
+    var sensorCadence: SensorCadence {
+        get { SensorCadence(fps: sensorFps, typed: sensorFpsWasTyped == true) }
+        set {
+            sensorFps = newValue.fps
+            sensorFpsWasTyped = newValue.typed ? true : nil
+        }
+    }
 
     static let `default` = CaptureSettings(
         cameraId: "alexa35",
@@ -189,7 +209,7 @@ struct CaptureSettings: Codable, Equatable, Hashable {
     var ignoringDialFields: CaptureSettings {
         var copy = self
         copy.shootHours = 0
-        copy.sensorFps = 0
+        copy.sensorCadence = SensorCadence(fps: 0)
         copy.projectFps = 0
         copy.mediaId = ""
         return copy
@@ -204,6 +224,7 @@ struct CameraSettingsMemory: Codable, Equatable, Hashable {
     let codecId: String
     let projectFps: Double
     let sensorFps: Double
+    let sensorFpsWasTyped: Bool?
     let sensorOverdrive: Bool
 
     init(settings: CaptureSettings) {
@@ -212,6 +233,7 @@ struct CameraSettingsMemory: Codable, Equatable, Hashable {
         codecId = settings.codecId
         projectFps = settings.projectFps
         sensorFps = settings.sensorFps
+        sensorFpsWasTyped = settings.sensorFpsWasTyped
         sensorOverdrive = settings.sensorOverdrive
     }
 
@@ -222,6 +244,7 @@ struct CameraSettingsMemory: Codable, Equatable, Hashable {
         restored.codecId = codecId
         restored.projectFps = projectFps
         restored.sensorFps = sensorFps
+        restored.sensorFpsWasTyped = sensorFpsWasTyped
         restored.sensorOverdrive = sensorOverdrive
         return restored
     }

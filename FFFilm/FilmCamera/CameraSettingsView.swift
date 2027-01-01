@@ -118,8 +118,23 @@ struct CameraSettings: View {
                                identifier: "camera-save-original", isOn: $settings.original)
             }
             SettingsCard(title: "camera.science", footer: "camera.autoCorrectScanHint") {
+                SettingsToggle(title: "camera.reciprocity", detail: "camera.reciprocity.hint", symbol: "timer",
+                               identifier: "camera-reciprocity", isOn: $settings.compensateReciprocity)
+                    .disabled(settings.simulatedStock == nil)
+                NavigationLink {
+                    CameraLUTSettings(library: settings.luts)
+                } label: {
+                    SettingsLabel(title: "camera.lut.title", symbol: "camera.filters")
+                    if let active = settings.luts.selected {
+                        Text(verbatim: active.name).font(.footnote).foregroundStyle(Palette.muted)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .buttonStyle(SettingsLinkStyle(arrow: "chevron.right"))
+                .accessibilityIdentifier("camera-lut-settings")
                 SettingsToggle(title: "camera.autoCorrectScan", symbol: "eyedropper.halffull",
                                identifier: "camera-auto-correct-scan", isOn: $settings.autoCorrectScan)
+                    .disabled(settings.simulatedStock == nil)
                 NavigationLink {
                     CameraColorInfo()
                 } label: {

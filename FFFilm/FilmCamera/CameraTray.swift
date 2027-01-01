@@ -269,7 +269,7 @@ private struct CameraTrayMenu: View {
         Grid(horizontalSpacing: 8, verticalSpacing: 20) {
             GridRow {
                 tile("camera.menu.film") { show(.film) } glyph: { Image(systemName: "film.stack") }
-                    .accessibilityLabel(Text(verbatim: AppText.key("camera.chooseFilm") + ", " + model.preferences.stock.name))
+                    .accessibilityLabel(Text(verbatim: AppText.key("camera.chooseFilm") + ", " + model.preferences.look.name))
                     .accessibilityIdentifier("camera-film")
                 tile("camera.menu.aspect") { show(.aspect) } glyph: {
                     Image(systemName: "viewfinder").font(.system(size: 38, weight: .light))
@@ -373,11 +373,11 @@ private struct CameraFilmPage: View {
 
     var body: some View {
         let comparison = model.comparison
-        CameraStockWheel(model: model, cellWidth: Self.side, spacing: 8) { stock in
+        CameraStockWheel(model: model, cellWidth: Self.side, spacing: 8) { look in
             RoundedRectangle(cornerRadius: 9).fill(.black)
                 .overlay {
                     Group {
-                        if let image = previews.images[stock] {
+                        if let image = previews.images[look] {
                             Image(decorative: image, scale: 1).resizable().scaledToFill()
                         } else if previews.incomplete || model.error != nil {
                             Image(systemName: "film").foregroundStyle(Palette.muted)
@@ -386,6 +386,14 @@ private struct CameraFilmPage: View {
                     .cameraUpright()
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(alignment: .bottomTrailing) {
+                    if case .lut = look {
+                        Text(verbatim: "LUT").font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                            .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 4))
+                            .cameraUpright().padding(3)
+                    }
+                }
                 .frame(width: Self.side, height: Self.side)
         }
         .frame(height: 68)

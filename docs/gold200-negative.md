@@ -1,10 +1,10 @@
 # GOLD 200 从感光层到输出
 
-iOS 与 iPadOS 的相机、选片、文件工作台和成片共用 [FilmPhotoRenderer](../FFFilm/FilmCamera/FilmPhotoRenderer.swift)。GOLD 200 额外模拟感光层间的空间作用。第 3 版配方让所有胶卷都在印相或扫描前加入密度颗粒，历史任务保留快门记录的处理版本。
+iOS 与 iPadOS 的相机、选片、文件工作台和成片共用 [FilmPhotoRenderer](../FFFilm/FilmCamera/FilmPhotoRenderer.swift)。本文记录 GOLD 200 的第 2、3 版专用资源及光谱研究工具。第 4 版已将层间作用扩展到所有彩色卷，改用 [192² 光谱感光表和独立显示变换](film-simulation-performance.md#查表颗粒与输出精度)。旧照片沿用拍摄时的版本。
 
 **比较的对象是 C-41 显影后负片的透射率和密度。** 相纸、扫描和显示单列。前端来自手机 RGB 的光谱估计，当前没有同批 GOLD 200 实物光谱。所有绝对密度和层间系数均来自模型，不能据此宣称与某卷负片一致。
 
-## 运行时顺序
+## 第 2、3 版运行时顺序
 
 | 次序 | 表达与单位 | 实现和约束 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ iOS 与 iPadOS 的相机、选片、文件工作台和成片共用 [FilmPhotoRen
 
 肤色样本来自 [Colour 的 ColorChecker N Ohta](https://colour.readthedocs.io/en/latest/generated/colour.SDS_COLOURCHECKERS.html) 两枚色块，只能检验色卡代理。另有一对构造的平滑反射率，限制在 0.02 至 0.34，D55 下 XYZ 相同，在模型绿敏层保留差异。两者在 D65 下不保证同色。该例说明给定观察者下的歧义，不能推断某款手机传感器的误差。
 
-研究用 [Status M 权重](../script/data/status-m-400-700.csv) 取自 [Jan Lohse 的固定版本](https://github.com/JanLohse/spectral_film_lut/blob/dd6b3ff2131c3c52ffabcc72196d71d73e717a2c/src/spectral_film_lut/core/densiometry.py#L63-L119)，附 [MIT 许可](../script/data/status-m-LICENSE.txt)。取 400–700 nm 内明确列出的 10 nm 节点，对对数光谱乘积取 10 的幂后逐列归一化。未列出的项按零权重舍弃，不对缺测光谱做外推。省略的 710–770 nm 约占所列红通道总权重的 0.2844%，该比例不能直接换算成样品的密度误差。该文件只用于离线研究，未验证等同现行 ISO 专用积分权重。上游未独立标明原始表值的再分发许可来源，文件未加入 App 资源。
+研究用 [Status M 权重](../script/data/status-m-400-700.csv) 取自 [Jan Lohse 的固定版本](https://github.com/JanLohse/spectral_film_lut/blob/dd6b3ff2131c3c52ffabcc72196d71d73e717a2c/src/spectral_film_lut/core/densiometry.py#L63-L119)，附 [MIT 许可](../script/data/status-m-LICENSE.txt)。校验 400–700 nm 的 31 个 10 nm 节点。仅在积分时省去所有通道权重均为零的行，当前为 400 nm。任一通道有正权重的节点缺测时仍拒绝产生密度结果。对其余节点，对对数光谱乘积取 10 的幂后逐列归一化。未列出的项按零权重舍弃，不对缺测光谱做外推。省略的 710–770 nm 约占所列红通道总权重的 0.2844%，该比例不能直接换算成样品的密度误差。该文件用于离线研究和[原厂曲线校准](film-camera.md#原厂曲线校准)的相对密度估算，未验证等同现行 ISO 专用积分权重。上游未独立标明原始表值的再分发许可来源，文件未加入 App 资源。
 
 按 `−log₁₀(Σ wᵢ T)` 估计各通道密度，测量光源已包含在权重中。净密度由样本读数减片基读数取得。直接平均光谱密度，或在积分前除以片基光谱，通常得不到同一个结果。
 

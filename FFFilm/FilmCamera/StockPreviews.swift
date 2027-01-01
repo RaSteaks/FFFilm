@@ -5,7 +5,7 @@ import SwiftUI
 /// catalogue each keep their own until the framing or exposure recipe changes.
 @MainActor @Observable
 final class StockPreviews {
-    private(set) var images: [FilmStock: CGImage] = [:]
+    private(set) var images: [CameraLook: CGImage] = [:]
     /// Hold the frozen sample only while a retry is possible. Moving subjects
     /// must see the same exposure on the successful and retried cells.
     private var retry: Retry?
@@ -16,7 +16,7 @@ final class StockPreviews {
     private struct Retry {
         let comparison: FilmCameraModel.Comparison
         let worker: StockThumbnails
-        let missing: [FilmStock]
+        let missing: [CameraLook]
     }
 
     func render(_ comparison: FilmCameraModel.Comparison, of model: FilmCameraModel) async {
@@ -29,9 +29,9 @@ final class StockPreviews {
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             guard !Task.isCancelled, model.comparison == comparison else { return }
         }
-        let selected = model.preferences.stock
+        let selected = model.preferences.look
         let worker: StockThumbnails
-        var remaining: [FilmStock]
+        var remaining: [CameraLook]
         if let retry, retry.comparison == comparison {
             worker = retry.worker
             remaining = retry.missing
@@ -41,7 +41,7 @@ final class StockPreviews {
             images = [:]
             guard let sample = model.comparisonSample() else { return }
             worker = StockThumbnails(source: sample.image, recipe: sample.recipe)
-            remaining = [selected] + FilmStock.allCases.filter { $0 != selected }
+            remaining = [selected] + model.preferences.looks.filter { $0 != selected }
         }
         // One failure must not cost the others their preview. GPU work can also
         // fail for a moment while a photo is being processed, so try it again.
@@ -50,14 +50,28 @@ final class StockPreviews {
             var pending = remaining[...]
             while let next = pending.first {
                 guard !Task.isCancelled else { return }
-                let count = round == 0 && next != selected ? StockThumbnails.batchSize : 1
-                let batch = pending.prefix(count)
-                pending = pending.dropFirst(batch.count)
-                // Keep failures in remaining. Retry them individually so one
-                // bad response cannot hide the neighbouring stocks.
-                guard let developed = try? await worker.thumbnails(batch) else { continue }
-                guard !Task.isCancelled, model.comparison == comparison else { return }
-                images.merge(developed) { _, new in new }
+                switch next {
+                case .stock:
+                    let count = round == 0 && next != selected ? StockThumbnails.batchSize : 1
+                    var stocks: [FilmStock] = []
+                    for look in pending.prefix(count) {
+                        guard case .stock(let stock) = look else { break }
+                        stocks.append(stock)
+                    }
+                    pending = pending.dropFirst(stocks.count)
+                    guard let developed = try? await worker.thumbnails(stocks[...]) else { continue }
+                    guard !Task.isCancelled, model.comparison == comparison else { return }
+                    for (stock, image) in developed { images[.stock(stock)] = image }
+                case .lut(let id, _):
+                    pending = pending.dropFirst()
+                    // Load one cube at a time on the thumbnail actor. Failures
+                    // stay in remaining and use the same retry path as stocks.
+                    let library = model.preferences.luts
+                    guard let item = library.items.first(where: { $0.id == id }),
+                          let image = try? await worker.thumbnail(for: item, file: library.source(for: item)) else { continue }
+                    guard !Task.isCancelled, model.comparison == comparison else { return }
+                    images[next] = image
+                }
             }
             remaining.removeAll { images[$0] != nil }
         }

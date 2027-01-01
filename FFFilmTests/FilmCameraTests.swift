@@ -47,8 +47,10 @@ struct FilmCameraTests {
     }
 
     private func logInput(_ image: CIImage, recipe: PhotoRecipe) -> CIImage {
-        let light = CameraColor.appleLight(image, signal: recipe.signal)
-        return CameraColor.logCoordinates(CameraColor.adaptedLight(light, recipe: recipe))
+        var archived = recipe
+        archived.process = .densityGrain
+        let light = CameraColor.filmInput(image, recipe: archived)
+        return CameraColor.logCoordinates(CameraColor.adaptedLight(light, recipe: archived))
     }
 
     @Test func appleLogReferencePointsAndWideGamutInput() throws {
@@ -93,12 +95,12 @@ struct FilmCameraTests {
     @Test func proFiltersBalanceTheIntendedLightAndCostRealExposure() throws {
         let source = CIImage(color: CIColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1, colorSpace: CameraColor.working)!)
             .cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
-        let light = CameraColor.appleLight(source, signal: .photo)
+        let light = CameraColor.filmInput(source, recipe: recipe())
         func exposure(_ stock: FilmStock, _ kelvin: Float, _ filter: FilmFilter?, nd: FilmND = .clear) -> [Float] {
             var request = recipe(stock)
             request.whiteBalanceKelvin = kelvin
             request.pro = filter.map { PhotoRecipe.Pro(filter: $0, autoCorrectScan: false, nd: nd) }
-            return rgb(CameraColor.adaptedLight(light, recipe: request), x: 10, y: 10).map { $0 * 12 }
+            return rgb(CameraColor.adaptedLight(light, recipe: request), x: 10, y: 10)
         }
         let automatic = exposure(.gold200, 3200, nil)
         #expect(automatic.allSatisfy { abs($0 - 0.18) < 0.0001 })
@@ -135,7 +137,568 @@ struct FilmCameraTests {
         var pixel = SIMD4<Float>()
         half.render(CameraColor.adaptedLight(light, recipe: halfRecipe), toBitmap: &pixel, rowBytes: 16,
                     bounds: CGRect(x: 10, y: 10, width: 1, height: 1), format: .RGBAf, colorSpace: CameraColor.working)
-        for channel in [pixel.x, pixel.y, pixel.z] { #expect(abs(12 * channel - 0.0028125) < 0.00001) }
+        for channel in [pixel.x, pixel.y, pixel.z] { #expect(abs(channel - 0.0028125) < 0.00001) }
+    }
+
+    @Test func cubeImportRejectsIncompleteTablesAndRespectsOrderAndDomain() throws {
+        let cube = """
+        # Red varies first. Swap red and blue over a restricted code range.
+        TITLE "Swap"
+        LUT_3D_SIZE 2
+        DOMAIN_MIN 0.1 0.1 0.1   # Apple Log codes
+        DOMAIN_MAX 0.5 0.5 0.5\t\t
+        0 0 0
+        0 0 1
+        0 1 0
+        0 1 1
+        1 0 0
+        1 0 1
+        1 1 0
+        1 1 1   # white
+        """
+        let lut = try CameraLUT.parse(cube, name: "Swap", conversion: .appleLogToRec709)
+        let space = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        // Published Apple Log values at 18% grey, the toe join and black are
+        // 0.48827246, 0.20855532 and 0.15047645 before domain scaling.
+        let patch = CIImage(color: CIColor(red: 0.18, green: 0.01, blue: 0, alpha: 1, colorSpace: CameraColor.working)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+        let output = try lut.apply(patch, cube: lut.cube())
+        var pixel = SIMD4<Float>()
+        context.render(output, toBitmap: &pixel, rowBytes: 16, bounds: CGRect(x: 4, y: 4, width: 1, height: 1),
+                       format: .RGBAf, colorSpace: space)
+        #expect(abs(pixel.x - 0.12619) < 0.002 && abs(pixel.y - 0.27139) < 0.002 && abs(pixel.z - 0.97068) < 0.002)
+        let look = try archivedLook(cube)
+        let linear = rgb(try look.apply(patch, cube: look.cube()), x: 4, y: 4)
+        // The same table interpreted as Apple Log output should return
+        // signed print light, including a blue channel well above white.
+        #expect(abs(linear[0] + 0.00475) < 0.0005 && abs(linear[1] - 0.02305) < 0.0005 && abs(linear[2] - 9.45948) < 0.02,
+                "Domain sample \(pixel) and decoded look \(linear)")
+        for bad in ["", "LUT_3D_SIZE 2\n1 0 0", "LUT_1D_SIZE 2\n" + cube, cube + "\n0 0 0",
+                    cube.replacingOccurrences(of: "SIZE 2", with: "SIZE 66"),
+                    cube.replacingOccurrences(of: "0.5 0.5 0.5", with: "0.5 0 0.5"),
+                    cube.replacingOccurrences(of: "0.5 0.5 0.5", with: "0.5 0.5 0.5 1"),
+                    cube.replacingOccurrences(of: "0 1 1", with: "0 1 1 0"),
+                    cube.replacingOccurrences(of: "0 1 1", with: "NaN 1 1")] {
+            #expect(throws: CameraLUT.Failure.self) { try CameraLUT.parse(bad, name: "Invalid") }
+        }
+    }
+
+    private let identityCube = """
+    LUT_3D_SIZE 2
+    0 0 0
+    1 0 0
+    0 1 0
+    1 1 0
+    0 0 1
+    1 0 1
+    0 1 1
+    1 1 1
+    """
+
+    /// Build a real pre-migration snapshot. Production imports cannot select
+    /// this former print stage, but unfinished photos still need to decode it.
+    private func archivedLook(_ cube: String, profile: CameraLUT.Profile = .appleLogToAppleLog) throws -> CameraLUT {
+        let table = try CameraLUT.parse(cube, name: "Archive")
+        let data = try JSONEncoder().encode(table.descriptor)
+        var record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        record.removeValue(forKey: "conversion")
+        record["profile"] = profile.rawValue
+        let old = try JSONDecoder().decode(CameraLUT.self, from: JSONSerialization.data(withJSONObject: record))
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try #require(table.pixels).write(to: file)
+        return try old.loaded(from: file)
+    }
+
+    @Test func standaloneLUTSkipsEveryStockAndMetersTheCameraScene() throws {
+        let table = try CameraLUT.parse(identityCube, name: "Probe")
+        let renderer = FilmPhotoRenderer()
+        let card = CIImage(color: CIColor(red: 0.18, green: 0.01, blue: 2, alpha: 1, colorSpace: CameraColor.working)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 192, height: 128))
+        let rec709 = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        func read(_ image: CIImage, x: CGFloat) -> SIMD4<Float> {
+            var value = SIMD4<Float>()
+            context.render(image, toBitmap: &value, rowBytes: 16, bounds: CGRect(x: x, y: 60, width: 1, height: 1),
+                           format: .RGBAf, colorSpace: rec709)
+            return value
+        }
+        for stock in FilmStock.allCases {
+            var request = recipe(stock)
+            request.lut = table
+            request.whiteBalanceKelvin = 2900
+            request.pro = .init(filter: .clear, autoCorrectScan: true)
+            request.filmExposure = FilmExposure(seconds: 10, sensorSeconds: 10, aperture: 2, native: 2, stock: stock)
+            #expect(try renderer.middleGrayOffset(recipe: request) == 0)
+            let finder = try renderer.finderImage(card, recipe: request, quality: .normal)
+            request.seed = 971
+            let photo = try renderer.image(card, recipe: request, quality: .finalPhoto)
+            for patch in [read(finder, x: 18), read(photo, x: 150)] {
+                #expect(abs(patch.x - 0.48827246) < 0.001 && abs(patch.y - 0.20855532) < 0.001 &&
+                        abs(patch.z - 0.77946743) < 0.001, "\(stock): \(patch)")
+            }
+            request.pro?.nd = .nd2
+            #expect(try renderer.middleGrayOffset(recipe: request) == 1)
+            let dimmed = read(try renderer.image(card, recipe: request, quality: .finalPhoto), x: 100)
+            #expect(abs(dimmed.z - 0.69455298) < 0.001)
+        }
+    }
+
+    @Test func lutInputMatchesTheDeclaredColourSpace() throws {
+        let sample = CIImage(color: CIColor(red: 0.45, green: 0.18, blue: 0.12, alpha: 1,
+                                            colorSpace: CameraColor.working)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        let rec709 = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        let sRGB = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let area = CGRect(x: 4, y: 4, width: 1, height: 1)
+        func read(_ image: CIImage, _ space: CGColorSpace) -> SIMD3<Float> {
+            var value = SIMD4<Float>()
+            context.render(image, toBitmap: &value, rowBytes: 16, bounds: area, format: .RGBAf, colorSpace: space)
+            return SIMD3(value.x, value.y, value.z)
+        }
+        for input in CameraLUT.Input.allCases {
+            let table = try CameraLUT.parse(identityCube, name: "Test", conversion: .init(input: input, output: .rec709))
+            let actual = read(try table.apply(sample, cube: table.cube()), rec709)
+            let expected: SIMD3<Float>
+            switch input {
+            case .appleLog, .appleLog2:
+                let rgb = SIMD3(0.45, 0.18, 0.12)
+                let linear = input == .appleLog ? rgb : CameraColor.rec2020ToApple * rgb
+                expected = SIMD3(Float(CameraColor.encode(linear.x)), Float(CameraColor.encode(linear.y)), Float(CameraColor.encode(linear.z)))
+            case .linearBT2020: expected = [0.45, 0.18, 0.12]
+            case .rec709: expected = read(sample, rec709)
+            case .displayP3: expected = read(sample, CameraColor.display)
+            case .sRGB: expected = read(sample, sRGB)
+            }
+            for c in 0..<3 { #expect(abs(actual[c] - expected[c]) < 0.002, "\(input): \(actual) vs \(expected)") }
+        }
+    }
+
+    @Test func logCubeInterpolatesTheLastCellAcrossAllThreeAxes() throws {
+        // One lit corner in a maximum-size cube. Its contribution at the
+        // centre of the final cell is 1/8 regardless of the working primaries.
+        let text = "LUT_3D_SIZE 65\n" + String(repeating: "0 0 0\n", count: 65 * 65 * 65 - 1) + "1 0.5 0.25\n"
+        let lut = try CameraLUT.parse(text, name: "Corner", conversion: .appleLogToRec709)
+        let cube = try lut.cube()
+        let rec709 = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        let area = CGRect(x: 0, y: 0, width: 1, height: 1)
+        for (code, weight) in [(63.0 / 64, 0.0), (63.5 / 64, 0.125), (1, 1)] {
+            let white = CGFloat(CameraColor.decode(code))
+            let print = CIImage(color: CIColor(red: white, green: white, blue: white, alpha: 1,
+                                               colorSpace: CameraColor.working)!).cropped(to: area)
+            let output = try lut.apply(print, cube: cube)
+            var pixel = SIMD4<Float>()
+            context.render(output, toBitmap: &pixel, rowBytes: 16, bounds: area, format: .RGBAf, colorSpace: rec709)
+            let reference = SIMD3<Float>(1, 0.5, 0.25) * Float(weight)
+            for c in 0..<3 { #expect(abs(pixel[c] - reference[c]) < 0.002, "\(pixel) vs \(reference)") }
+        }
+    }
+
+    @Test func archivedIdentityLogLookPreservesTheDevelopedFilm() throws {
+        let probe = try archivedLook(identityCube)
+        let signed = CIImage(color: CIColor(red: -0.02, green: 0.18, blue: 4, alpha: 1, colorSpace: CameraColor.working)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        let linear = rgb(try probe.apply(signed, cube: probe.cube()), x: 4, y: 4)
+        #expect(abs(linear[0] + 0.02) < 0.0001 && abs(linear[1] - 0.18) < 0.0005 && abs(linear[2] - 4) < 0.005)
+        let renderer = FilmPhotoRenderer()
+        let scene = input(width: 192, height: 128)
+        for stock in [FilmStock.gold200, .triX400] {
+            var request = recipe(stock)
+            request.whiteBalanceKelvin = 4300
+            request.pro = .init(filter: .amber85B, autoCorrectScan: true)
+            let viewed = try renderer.image(scene, recipe: request, quality: .finalPhoto)
+            request.lut = probe
+            let filtered = try renderer.image(scene, recipe: request, quality: .finalPhoto)
+            for x: CGFloat in [40, 150] {
+                let reference = rgb(viewed, x: x, y: 64)
+                let measured = rgb(filtered, x: x, y: 64)
+                for c in 0..<3 {
+                    #expect(abs(measured[c] - reference[c]) < 0.002, "\(stock) channel \(c): \(measured) vs \(reference)")
+                }
+            }
+        }
+    }
+
+    @Test func onlyOneDisplayMappingFollowsTheLinearPrint() throws {
+        // A pass-through table exposes exactly which values reach an output
+        // LUT. The three white levels are also nodes of the shipped 65³ view.
+        let conversion = try CameraLUT.parse(identityCube, name: "Codes", conversion: .appleLogToRec709)
+        let creative = try archivedLook(identityCube)
+        let rec709 = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        let half = CIContext(options: [.workingColorSpace: CameraColor.working, .workingFormat: CIFormat.RGBAh])
+        let renderer = FilmPhotoRenderer()
+        let area = CGRect(x: 0, y: 0, width: 1, height: 1)
+        var request = recipe()
+        func green(_ white: CGFloat, _ filter: CameraLUT?, space: CGColorSpace) throws -> Float {
+            let print = CIImage(color: CIColor(red: white, green: white, blue: white, alpha: 1,
+                                               colorSpace: CameraColor.working)!).cropped(to: area)
+            request.lut = filter
+            let finished = try request.sceneLUT == nil
+                ? renderer.finishPrint(print, recipe: request)
+                : renderer.develop(filmLight: print, recipe: request, quality: .finalPhoto,
+                                   frameSize: area.size, clippedHighlights: false)
+            var sample = SIMD4<Float>()
+            half.render(finished, toBitmap: &sample, rowBytes: 16, bounds: area, format: .RGBAf, colorSpace: space)
+            return sample.y
+        }
+        let anchors: [(CGFloat, Float, Float)] = [(1, 0.694553, 0.77295), (2, 0.779467, 0.90186), (4, 0.864676, 0.95020)]
+        for (white, code, viewed) in anchors {
+            let output = try green(white, conversion, space: rec709)
+            let look = try green(white, creative, space: CameraColor.working)
+            let plain = try green(white, nil, space: CameraColor.working)
+            let patch = CIImage(color: CIColor(red: white, green: white, blue: white, alpha: 1,
+                                               colorSpace: CameraColor.working)!).cropped(to: area)
+            let unviewed = rgb(try creative.apply(patch, cube: creative.cube()), x: 0, y: 0)
+            #expect(unviewed.allSatisfy { abs($0 - Float(white)) < 0.001 }, "Unequal white channels: \(unviewed)")
+            #expect(abs(output - code) < 0.002, "Output LUT at \(white): \(output)")
+            #expect(abs(look - viewed) < 0.002 && abs(plain - viewed) < 0.002, "View at \(white): \(look), \(plain)")
+        }
+        // Only a look BEFORE the view can distinguish these two whites.
+        // The selected toe and shoulder codes correspond to 18% and 100%.
+        let shoulder = try archivedLook("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.69455298 0.86467598\n" +
+            String(repeating: "0.48827246 0.48827246 0.48827246\n0.69455298 0.69455298 0.69455298\n", count: 4))
+        #expect(abs(try green(1, shoulder, space: CameraColor.working) - 0.18) < 0.003)
+        #expect(abs(try green(4, shoulder, space: CameraColor.working) - 0.773) < 0.003)
+
+        // Once toned, the silver print needs the colour view, even when a
+        // single channel alone exceeds white. The 1D neutral axis clips it.
+        request.stock = .triX400
+        let toned = try archivedLook("LUT_3D_SIZE 2\n" + String(repeating: "0.75 0.5 0.5\n", count: 8))
+        #expect(abs(try green(0.18, toned, space: CameraColor.working) - 0.48339) < 0.004)
+    }
+
+    @Test func previousLogConversionsKeepTheirOriginalOrderOnlyOnReplay() throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut.log." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let id = UUID().uuidString
+        let descriptor = """
+        {"id":"\(id)","name":"Old","side":2,"minimum":[0,0,0],"maximum":[1,1,1],"profile":"appleLogToRec709"}
+        """
+        defaults.set(Data("[\(descriptor)]".utf8), forKey: "fffilm.camera.luts.v1")
+        defaults.set(id, forKey: "fffilm.camera.lut.selected")
+        let file = folder.appending(path: id)
+        let probe = try CameraLUT.parse(identityCube, name: "Codes")
+        try #require(probe.pixels).write(to: file)
+        let archived = try JSONDecoder().decode(CameraLUT.self, from: Data(descriptor.utf8)).loaded(from: file)
+        let library = CameraLUTLibrary(defaults: defaults, root: folder)
+        let current = try #require(library.selected)
+        #expect(current.id == archived.id && current.conversion == .appleLogToRec709)
+        let rec709 = try #require(CGColorSpace(name: CGColorSpace.itur_709))
+        let area = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let print = CIImage(color: CIColor(red: 4, green: 4, blue: 4, alpha: 1, colorSpace: CameraColor.working)!)
+            .cropped(to: area)
+        let renderer = FilmPhotoRenderer()
+        var request = recipe()
+        // Reusing one renderer must also switch kernels for the same UUID.
+        let replays: [(CameraLUT, Float)] = [(archived, 0.68831), (current, 0.86468), (archived, 0.68831)]
+        for (filter, expected) in replays {
+            request.lut = filter
+            let result = try filter.isLegacy
+                ? renderer.finishPrint(print, recipe: request)
+                : renderer.develop(filmLight: print, recipe: request, quality: .normal,
+                                   frameSize: area.size, clippedHighlights: false)
+            var pixel = SIMD4<Float>()
+            context.render(result, toBitmap: &pixel, rowBytes: 16, bounds: area, format: .RGBAf, colorSpace: rec709)
+            #expect(abs(pixel.y - expected) < 0.002, "\(pixel) vs \(expected)")
+        }
+    }
+
+    @Test func legacySRGBFilterRemainsAvailableOnlyForReplay() throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut.legacy." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let id = UUID().uuidString
+        let oldList = """
+        [{"id":"\(id)","name":"Legacy","side":2,"minimum":[0,0,0],"maximum":[1,1,1]}]
+        """
+        defaults.set(Data(oldList.utf8), forKey: "fffilm.camera.luts.v1")
+        defaults.set(id, forKey: "fffilm.camera.lut.selected")
+        let file = folder.appending(path: id)
+        let nodes = [SIMD4<Float16>](repeating: [0.2, 0.4, 0.8, 1], count: 8)
+        try nodes.withUnsafeBytes { try Data($0).write(to: file) }
+        let library = CameraLUTLibrary(defaults: defaults, root: folder)
+        let item = try #require(library.items.first)
+        #expect(item.isLegacy && library.selected == nil)
+        #expect(throws: CameraLUT.Failure.self) { try library.select(item) }
+        let replay = try item.loaded(from: file)
+        let photo = try replay.apply(input(), cube: replay.cube())
+        var patch = SIMD4<Float>()
+        context.render(photo, toBitmap: &patch, rowBytes: 16, bounds: CGRect(x: 10, y: 10, width: 1, height: 1),
+                       format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        #expect(abs(patch.x - 0.2) < 0.002 && abs(patch.y - 0.4) < 0.002 && abs(patch.z - 0.8) < 0.002)
+        try library.remove(item)
+        #expect(library.items.isEmpty)
+    }
+
+    @Test func customRollsFollowLUTIdentityAcrossRenamesAndProjects() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut.rolls." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let prefs = CameraPreferences(defaults: defaults, lutRoot: folder.appending(path: "luts"))
+        let store = CameraWidgetStore(directory: folder)
+        let publisher = CameraWidgetPublisher(preferences: prefs, store: store) { _ in }
+        let root = folder.appending(path: "photos")
+        let queue = CameraDelivery(root: root, library: CameraAlbumProbe(), widgets: publisher)
+        await queue.activate()
+        await queue.loadAlbum()
+        let file = try jpeg()
+        let first = try CameraLUT.parse(identityCube, name: "One")
+        let second = try CameraLUT.parse(identityCube, name: "Two")
+        func capture() async throws -> CameraShot {
+            let request = prefs.recipe(portrait: false, front: false, signal: .photo, kelvin: 5000, seed: 3)
+            try #require(queue.beginCapture())
+            let shot = try await queue.accept(file, recipe: request, date: .now)
+            try await waitFor { !queue.busy && queue.pending.isEmpty }
+            return shot
+        }
+        try prefs.luts.save(first, name: "夜 / Blue_01", conversion: .appleLogToRec709)
+        let a = try await capture()
+        #expect(a.position.frame == 1 && queue.position(.gold200).frame == 1)
+        await publisher.lastWrite?.value
+        #expect(store.read()?.displayName == "夜 / Blue_01" && store.read()?.position.frame == 2)
+        try prefs.luts.save(try #require(prefs.luts.items.first), name: "夜景")
+        let b = try await capture()
+        #expect(b.position.frame == 2 && b.recipe.look.id == a.recipe.look.id)
+        #expect(a.recipe.look.name == "夜 / Blue_01" && b.recipe.look.name == "夜景")
+        try prefs.luts.save(second, name: "另一卷", conversion: .init(input: .sRGB, output: .sRGB))
+        try prefs.luts.select(first)
+        #expect(prefs.look.name == "夜景" && queue.position(for: prefs.look).frame == 3)
+        try prefs.luts.select(second)
+        #expect(prefs.luts.selected?.conversion == .init(input: .sRGB, output: .sRGB))
+        let c = try await capture()
+        #expect(c.position.frame == 1 && queue.position(for: a.recipe.look).frame == 3)
+        #expect(queue.position(for: c.recipe.look).frame == 2 && queue.position(.gold200).frame == 1)
+        let standard = queue.currentProject.id
+        try await queue.createProject(named: "Next")
+        #expect(queue.position(for: a.recipe.look).frame == 1 && queue.position(for: c.recipe.look).frame == 1)
+        try await queue.selectProject(standard)
+        try prefs.luts.remove(first)
+        let reopened = CameraDelivery(root: root, library: CameraAlbumProbe())
+        await reopened.activate()
+        await reopened.loadAlbum()
+        #expect(reopened.album == [CameraAlbumPhoto(c), CameraAlbumPhoto(b), CameraAlbumPhoto(a)])
+        #expect(reopened.position(for: a.recipe.look).frame == 3)
+        let old = try #require(reopened.album.last)
+        #expect(await reopened.albumImage(old, longEdge: 100) != nil)
+        // Only the damaged sidecar loses its title. Other shots of the same
+        // LUT keep their original titles, project and roll identity.
+        let title = CameraAlbumPhoto.labelFile(old.url(in: root))
+        let reader = CameraAlbumReader(root: root)
+        for bytes in [Data([0xff, 0xfe, 0x8a, 0xb0]), Data()] {
+            try bytes.write(to: title)
+            let recovered = try await reader.list(projectID: standard)
+            #expect(recovered.map(\.id) == [c.id, b.id, a.id])
+            #expect(recovered.last?.look.id == old.look.id)
+            #expect(recovered.last?.look.name == "3D LUT " + first.id.uuidString.prefix(8))
+            #expect(recovered.first(where: { $0.id == b.id })?.look.name == "夜景")
+        }
+        try await reopened.removeReview(old)
+        #expect(!FileManager.default.fileExists(atPath: CameraAlbumPhoto.labelFile(old.url(in: root)).path))
+        #expect(reopened.position(for: a.recipe.look).frame == 3)
+    }
+
+    @Test func neutralLUTBorderUsesTheFrozenUnicodeNameAndRoll() async throws {
+        var lut = try CameraLUT.parse(identityCube, name: "夜航 · Blue Hour")
+        let position = RollPosition(exposures: 47)
+        for edges in [FilmEdgePosition.topBottom, .leftRight] {
+            lut.name = "夜航 · Blue Hour"
+            var art = FilmBorder.Preview(stock: .gold200, frame: position.frame, aspect: .classic,
+                                         portrait: edges == .leftRight, position: edges,
+                                         lut: FilmBorder.LUTMark(lut, position: position))
+            let image = try await art.render()
+            let original = try #require(UIImage(cgImage: image).pngData())
+            Attachment.record(original, named: "LUT-\(edges.rawValue).png")
+            art = FilmBorder.Preview(stock: .triX400, frame: position.frame, aspect: .classic,
+                                     portrait: edges == .leftRight, position: edges, lut: art.lut)
+            let alternate = try await art.render()
+            #expect(UIImage(cgImage: alternate).pngData() == original)
+            lut.name = "日光 · Blue Hour"
+            art.lut = FilmBorder.LUTMark(lut, position: position)
+            let renamed = try await art.render()
+            #expect(UIImage(cgImage: renamed).pngData() != original)
+            art.lut = FilmBorder.LUTMark(lut, position: RollPosition(exposures: 11))
+            let previous = try await art.render()
+            #expect(UIImage(cgImage: previous).pngData() != UIImage(cgImage: renamed).pngData())
+            let overlay = CIImage(cgImage: image)
+            // Read both orientations along the strip. Bright lettering starts
+            // at the opening's left edge, independent of the two label widths.
+            let strip = edges == .leftRight ? overlay.oriented(.right) : overlay
+            let gate = CameraGate(in: strip.extent.size, aspect: .classic, portrait: false, edges: .topBottom)
+            let rows = Int(gate.image.minY.rounded())
+            let width = Int(strip.extent.width)
+            for y in [0, Int(strip.extent.height) - rows] {
+                var pixels = [UInt8](repeating: 0, count: width * rows * 4)
+                context.render(strip, toBitmap: &pixels, rowBytes: width * 4,
+                               bounds: CGRect(x: 0, y: y, width: width, height: rows), format: .RGBA8, colorSpace: CameraColor.display)
+                let first = try #require((0..<width).first { x in
+                    stride(from: x * 4, to: pixels.count, by: width * 4).contains { pixels[$0] > 180 }
+                })
+                #expect(abs(CGFloat(first) - gate.image.minX) < 3)
+            }
+            let white = CIImage(color: .white).cropped(to: overlay.extent)
+            let framed = overlay.composited(over: white)
+            let center = rgb(framed, x: overlay.extent.midX, y: overlay.extent.midY)
+            #expect(center.allSatisfy { $0 > 0.99 })
+            // Keep the final character visible even at the display-name
+            // limit. A fixed-width clipped label would lose this change.
+            let prefix = String(repeating: "夜", count: 39)
+            lut.name = prefix + "东"
+            art.lut = FilmBorder.LUTMark(lut, position: position)
+            let east = try await art.render()
+            lut.name = prefix + "西"
+            art.lut = FilmBorder.LUTMark(lut, position: position)
+            let west = try await art.render()
+            #expect(UIImage(cgImage: east).pngData() != UIImage(cgImage: west).pngData())
+        }
+    }
+
+    @Test func shutterWaitsForTheSelectedLUTToReachTheFinder() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut.finder." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let prefs = CameraPreferences(defaults: defaults, lutRoot: folder.appending(path: "library"))
+        let delivery = CameraDelivery(root: folder.appending(path: "jobs"), library: CameraAlbumProbe())
+        await delivery.activate()
+        let model = FilmCameraModel(preferences: prefs, delivery: delivery, hardware: CameraFixture())
+        let feed = model.feed
+        // Control only the drawable acknowledgements. Actual finder frames
+        // and the shutter recipe still come from the running camera model.
+        feed.present = { _, _ in }
+        model.start()
+        defer { model.stop() }
+        try await waitFor { model.canShoot && feed.image != nil }
+        let lut = try CameraLUT.parse("LUT_3D_SIZE 2\n" + String(repeating: "0.9 0.2 0.1\n", count: 8), name: "Red")
+        model.finderCovered = true
+        try prefs.luts.save(lut, name: lut.name, conversion: .appleLogToRec709)
+        #expect(!model.canShoot)
+        model.finderCovered = false
+        try await waitFor { feed.frame?.lutID == lut.id }
+        #expect(model.controls.film == nil && prefs.simulatedStock == nil)
+        let stale = try #require(feed.presentation(for: feed.sessionID))
+        model.takePhoto()
+        #expect(!model.shooting && !delivery.reserving)
+        model.selectStock(.gold200)
+        #expect(prefs.luts.selected == nil)
+        model.refreshLUT()
+        try await waitFor { feed.frame?.lutID == nil }
+        let unfiltered = try #require(feed.presentation(for: feed.sessionID))
+        stale()
+        await Task.yield()
+        #expect(!model.canShoot)
+        unfiltered()
+        try await waitFor { model.canShoot }
+        try prefs.luts.select(lut)
+        model.refreshLUT()
+        try await waitFor { feed.frame?.lutID == lut.id }
+        let displayed = try #require(feed.presentation(for: feed.sessionID))
+        displayed()
+        try await waitFor { model.canShoot }
+        let image = try #require(feed.image)
+        let center = rgb(image, x: image.extent.midX, y: image.extent.midY)
+        #expect(center[0] > center[1] * 3)
+        delivery.suspend()
+        model.takePhoto()
+        try await waitFor { !model.shooting && !delivery.busy && delivery.pending.count == 1 }
+        #expect(delivery.pending.first?.recipe.lut?.id == lut.id)
+        #expect(delivery.pending.first?.recipe.lightField == nil && delivery.pending.first?.recipe.spectralLight == nil)
+    }
+
+    @Test(arguments: CameraLUT.Output.allCases)
+    func namedLUTSurvivesDeletionForPendingPrintsAndNeverChangesTheOriginal(output: CameraLUT.Output) async throws {
+        let conversion = CameraLUT.Conversion(input: .appleLog, output: output)
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let url = folder.appending(path: "tone.CUBE")
+        let style = "LUT_3D_SIZE 2\r\nLUT_3D_INPUT_RANGE 0 1\r\n" + String(repeating: "0.8 0.4 0.2\r\n", count: 8)
+        try Data(style.utf8).write(to: url)
+        let root = folder.appending(path: "library")
+        let library = CameraLUTLibrary(defaults: defaults, root: root)
+        let imported = try await CameraLUT.read(url)
+        try FileManager.default.removeItem(at: url)
+        for invalid in ["  ", "Blue\nHour", String(repeating: "夜", count: 41)] {
+            #expect(throws: CameraLUT.Failure.self) { try library.save(imported, name: invalid, conversion: conversion) }
+        }
+        #expect(throws: CameraLUT.Failure.self) { try library.save(imported, name: "Sunset") }
+        try library.save(imported, name: "  Sunset ", conversion: conversion)
+        #expect(library.items.count == 1 && library.selected?.name == "Sunset")
+        let duplicate = try CameraLUT.parse(style, name: "copy")
+        #expect(throws: CameraLUT.Failure.self) { try library.save(duplicate, name: "sunset", conversion: conversion) }
+        try library.save(try #require(library.items.first), name: "暖色")
+        let prefs = CameraPreferences(defaults: defaults, lutRoot: root)
+        #expect(prefs.luts.selected?.name == "暖色")
+        prefs.plain = true
+        prefs.original = true
+        var request = prefs.recipe(portrait: false, front: false, signal: .photo, kelvin: 4300, seed: 10)
+        request.whitePoint = CameraWhitePoint(gains: SIMD3(2, 1, 1.4), tint: 12, duv: 0.007)
+        request.pro = .init(filter: .amber85B, autoCorrectScan: true)
+        let original = try jpeg()
+        let image = try #require(CIImage(data: original))
+        let renderer = FilmPhotoRenderer()
+        let finder = try renderer.finderImage(image, recipe: request, quality: .normal)
+        let worker = StockThumbnails(source: image, recipe: request)
+        let item = try #require(prefs.luts.items.first)
+        let thumb = CIImage(cgImage: try await worker.thumbnail(for: item, file: prefs.luts.source(for: item)))
+        let stocks = try await worker.thumbnails([.gold200, .triX400])
+        let silver = CIImage(cgImage: try #require(stocks[.triX400]))
+        let mono = rgb(silver, x: 40, y: 40)
+        #expect(abs(mono[0] - mono[1]) < 0.005 && abs(mono[1] - mono[2]) < 0.005)
+        let archiveRoot = folder.appending(path: "photos")
+        let archive = CameraPhotoArchive(root: archiveRoot)
+        _ = try await archive.open()
+        _ = try await archive.enqueue(original, recipe: request, date: .now)
+        try prefs.luts.remove(try #require(prefs.luts.items.first))
+        #expect(prefs.luts.selected == nil && CameraLUTLibrary(defaults: defaults, root: root).items.isEmpty)
+        let reopened = CameraPhotoArchive(root: archiveRoot)
+        let journal = try await reopened.open()
+        let shot = try #require(journal.pending.first)
+        #expect(shot.recipe.process == .spectral && shot.recipe.whitePoint == request.whitePoint)
+        #expect(shot.recipe.lut?.name == "暖色" && shot.recipe.lut?.pixels == nil)
+        #expect(shot.recipe.sceneLUT?.conversion == conversion)
+        let file = reopened.original(shot)
+        let retry = FilmPhotoRenderer()
+        let files = try retry.render(shot: shot, source: file)
+        #expect(files.count == 3 && files.last == file)
+        #expect(try Data(contentsOf: file) == original)
+        let review = CIImage(cgImage: try retry.preview(shot: shot, source: file, longEdge: 240))
+        let copies = try files.prefix(2).map { try #require(CIImage(contentsOf: $0)) }
+        let spaceName: CFString = switch output {
+        case .rec709: CGColorSpace.itur_709
+        case .displayP3: CGColorSpace.displayP3
+        case .sRGB: CGColorSpace.sRGB
+        }
+        let space = try #require(CGColorSpace(name: spaceName))
+        let expected = SIMD3<Float>(0.8, 0.4, 0.2)
+        for picture in [finder, thumb, review] + copies {
+            var patch = SIMD4<Float>()
+            let area = CGRect(x: picture.extent.midX, y: picture.extent.midY, width: 1, height: 1)
+            context.render(picture, toBitmap: &patch, rowBytes: 16, bounds: area, format: .RGBAf, colorSpace: space)
+            for c in 0..<3 { #expect(abs(patch[c] - expected[c]) < 0.03, "\(patch) vs \(expected)") }
+        }
     }
 
     @Test(arguments: [false, true])
@@ -239,6 +802,24 @@ struct FilmCameraTests {
             return offset
         }
         for stock in FilmStock.allCases { try check(recipe(stock)) }
+        let duv = try #require(CameraColor.duv(x: 0.3127, y: 0.3290, kelvin: 6504))
+        #expect(abs(duv - 0.0032) < 0.0004)
+        #expect(CameraColor.duv(x: 0, y: 0, kelvin: 5200) == nil)
+        var scene = recipe(.portra400)
+        let auto = try check(scene)
+        scene.whitePoint = .init(gains: SIMD3(1.9, 1, 1.4), tint: 17, duv: 0.012)
+        #expect(try check(scene) == auto)
+        scene.pro = .init(filter: .clear, autoCorrectScan: false)
+        let green = try check(scene)
+        scene.whitePoint = .init(gains: SIMD3(1.4, 1, 1.1), tint: -17, duv: -0.012)
+        #expect(abs(try check(scene) - green) > 0.01)
+        scene.pro = .init(filter: .clear, autoCorrectScan: true)
+        try check(scene)
+        let reference = try CameraFilmReference(stock: .cine800t, renderer: renderer)
+        var cinema = recipe(.cine800t)
+        cinema.whiteBalanceKelvin = 5150
+        cinema.whitePoint = scene.whitePoint
+        #expect(abs(try check(cinema) - reference.offset(at: 5150, duv: -0.012)) < 0.015)
         var trimmed = recipe(.portra400)
         for tint in [-100, 100, 0] {
             trimmed.tint = tint
@@ -343,7 +924,7 @@ struct FilmCameraTests {
         }
     }
 
-    @Test func equivalentSignalsConvergeOnOneAppleLog2Lookup() throws {
+    @Test func equivalentSignalsConvergeOnOneLinearFilmInput() throws {
         var options = recipe()
         options.signal = .hlg
         for (code, light) in [(0.5, 0.31450984), (0.75, 1.0), (1.0, 3.77411822)] {
@@ -369,6 +950,8 @@ struct FilmCameraTests {
             let code = rgb(logInput(patch, recipe: options), x: 120, y: 70)
             let expected: [Float] = [0.56964737, 0.41130071, 0.34456469]
             for i in expected.indices { #expect(abs(code[i] - expected[i]) < 0.002) }
+            let linear = rgb(CameraColor.filmInput(patch, recipe: options), x: 120, y: 70)
+            for (actual, value) in zip(linear, [Float(0.37), 0.10, 0.04]) { #expect(abs(actual - value) < 0.002) }
             let output = rgb(try renderer.image(patch, recipe: options, quality: .finalPhoto), x: 120, y: 70)
             if let reference {
                 for i in reference.indices { #expect(abs(output[i] - reference[i]) < 0.003) }
@@ -408,6 +991,7 @@ struct FilmCameraTests {
                 let image = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 192, height: 128))
                 var source = recipe()
                 source.signal = signal
+                source.process = .densityGrain
                 for edge: CGFloat? in [nil, 96, 144] {
                     let light = try renderer.framedLight(image, recipe: source, longEdge: edge)
                     let measured = SIMD3<Float>(rgb(light, x: 46, y: 30)) * 12
@@ -415,11 +999,18 @@ struct FilmCameraTests {
                     if edge == nil {
                         // Neutral attenuation must preserve out-of-gamut signs.
                         var filtered = recipe(.triX400)
+                        filtered.process = .densityGrain
                         filtered.pro = .init(filter: .clear, autoCorrectScan: false, nd: .nd64)
                         let dimmed = CameraColor.adaptedLight(light, recipe: filtered)
                         let restored = SIMD3<Float>(rgb(dimmed, x: 46, y: 30)) * (12 * 64)
                         for i in 0..<3 { #expect(abs(restored[i] - expected[i]) < 0.002) }
                     }
+                }
+                source.process = .spectral
+                let working = try renderer.framedLight(image, recipe: source, longEdge: 96)
+                let target: [Float] = expected.x < 0 ? [0.01, 0.5, 0.01] : [-0.02, 0.04, 0.4]
+                for (point, reference) in zip(rgb(working, x: 46, y: 30), target) {
+                    #expect(abs(point - reference) < 0.002)
                 }
                 for stock in [FilmStock.triX400, .gold200, .portra400, .cine800t] {
                     var options = recipe(stock)
@@ -482,15 +1073,15 @@ struct FilmCameraTests {
             for edge: CGFloat in [100, 96, 64, 40] {
                 let light = try renderer.framedLight(image, recipe: options, longEdge: edge)
                 for value in rgb(light, x: 18, y: 12) {
-                    #expect(abs(12 * value - 0.30) < 0.008, "\(signal), edge \(edge): \(12 * value)")
+                    #expect(abs(value - 0.30) < 0.008, "\(signal), edge \(edge): \(value)")
                 }
             }
             let original = try renderer.framedLight(image, recipe: options, longEdge: nil)
             #expect(original.extent == image.extent)
             // Core Image's y origin is at the bottom. Mirroring the top-first
             // buffer puts the 18% and 100% samples at opposite corners.
-            #expect(abs(12 * rgb(original, x: 18, y: 13)[1] - 0.18) < 0.005)
-            #expect(abs(12 * rgb(original, x: 19, y: 12)[1] - 1) < 0.015)
+            #expect(abs(rgb(original, x: 18, y: 13)[1] - 0.18) < 0.005)
+            #expect(abs(rgb(original, x: 19, y: 12)[1] - 1) < 0.015)
         }
     }
 
@@ -603,9 +1194,26 @@ struct FilmCameraTests {
         let corner = CGRect(x: 0, y: 0, width: 0.01, height: 0.01)
         let red = try #require(CameraSampleMeter.linearSamples(buffer, region: corner, count: 1)?.first)
         #expect(abs(red - 0.2126) < 0.005)
+        let sRGB = try #require(CameraSampleMeter.sceneSamples(buffer, count: 64)?.first)
+        #expect(abs(sRGB.x - 0.6274) < 0.01 && abs(sRGB.y - 0.0691) < 0.005)
         CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
         let p3 = try #require(CameraSampleMeter.linearSamples(buffer, region: corner, count: 1)?.first)
         #expect(abs(p3 - 0.229) < 0.005)
+        let wide = try #require(CameraSampleMeter.sceneSamples(buffer, count: 64)?.first)
+        #expect(abs(wide.x - 0.7538) < 0.01 && abs(wide.y - 0.0457) < 0.005)
+        // The red channel is at the video ceiling even though its new
+        // working-space red component is far below 1.
+        #expect(wide.w > 0.98 && sRGB.w > 0.98)
+        let redMeter = CameraSampleMeter(region: corner)
+        let redReading = try #require(redMeter.reading(buffer, previewCorrection: 0, response: .identity))
+        #expect(redReading.saturated && redReading.level < 0.25)
+        let mixed = try #require(all.reading(buffer, previewCorrection: 0, response: .identity))
+        #expect(!mixed.saturated)
+        let clipped = Array(repeating: SIMD3(wide.x, wide.y, wide.z), count: 256)
+        let unexposed = Array(repeating: SIMD3<Float>(repeating: 0.045), count: 256)
+        let match = CameraPreviewResponse.fit(video: clipped, raw: unexposed, previous: .identity,
+                                              workingToVideo: CameraSampleMeter.workingToVideo(buffer))
+        #expect(match == nil)
         if !bgra {
             // The same transfer tag can resolve to different system profiles.
             // Compare with the actual linear input to the film renderer.
@@ -617,6 +1225,28 @@ struct FilmCameraTests {
                 #expect(abs(measured - patch[1]) < 0.001, "Meter (measured), finder (patch)")
             }
         }
+    }
+
+    @Test func saturatedBlueBlocksOnlyAnUnreliableExposureIncrease() throws {
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &storage) == kCVReturnSuccess)
+        let buffer = try #require(storage)
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+        try #require(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
+        let pixels = CVPixelBufferGetBaseAddress(buffer)!
+        for y in 0..<64 {
+            let row = pixels.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<64 { row[x] = x < 32 ? 0xFF0000FF : 0xFF404040 }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        // A small background patch cannot rescue a region dominated by a
+        // clipped blue lamp. A wider gate with usable samples can still lift.
+        var lamp = CameraSampleMeter(region: CGRect(x: 0, y: 0, width: 0.56, height: 1))
+        var wider = CameraSampleMeter(region: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(lamp.update(buffer, time: 0, bias: 0, range: -3...3) == nil)
+        #expect(!lamp.needsSample)
+        #expect((lamp.update(buffer, time: 1, bias: 0, range: -3...3, previewCorrection: 2) ?? 0) < 0)
+        #expect((wider.update(buffer, time: 0, bias: 0, range: -3...3) ?? 0) > 0)
     }
 
     @Test func filmBiasFollowsLightAndDialButRespectsExposureLock() throws {
@@ -737,6 +1367,186 @@ struct FilmCameraTests {
         #expect(exposure.correction == 0)
         exposure.observe(light: [Float](repeating: 1, count: 256), meter: fast, time: 3.2)
         #expect(exposure.correction == 0)
+    }
+
+    @Test func rawExposureAndToneLimitsAreIndependentOfPreviewHistory() throws {
+        func samples(_ low: Float, _ high: Float) -> [SIMD3<Float>] {
+            (0..<256).map { SIMD3(repeating: 0.18 * exp2($0.isMultiple(of: 2) ? low : high)) }
+        }
+        for (low, high) in [(Float(-3), Float(-1)), (0.55, 1.8)] {
+            let finder = samples(low, high)
+            let raw = samples(1.5 * low - 1, 1.5 * high - 1)
+            let first = try #require(CameraPreviewResponse.fit(video: finder, raw: raw, previous: .identity))
+            let calibrated = try #require(first.response)
+            let second = try #require(CameraPreviewResponse.fit(video: finder, raw: raw, previous: calibrated))
+            #expect(abs(first.ev - 1) < 0.001 && abs(second.ev - first.ev) < 0.001)
+            let flat = try #require(CameraPreviewResponse.fit(video: samples(-1, -1), raw: samples(-2, -2),
+                                                             previous: calibrated))
+            #expect(abs(flat.ev - 1) < 0.001 && flat.response == nil)
+        }
+
+        // The first source has broad support, the second has steep contrast.
+        // Their interpolated curve must be bounded in both CPU and Metal.
+        let broad = CameraPreviewResponse.fit(video: samples(-4.3, -1), raw: samples(-4.515, -1.05), previous: .identity)
+        let steep = CameraPreviewResponse.fit(video: samples(-1.25, 0.75), raw: samples(-2.75, 1.65), previous: .identity)
+        var bank = CameraPreviewResponse.Calibration()
+        bank.record(try #require(broad?.response), kelvin: 6400)
+        bank.record(try #require(steep?.response), kelvin: 3200)
+        let patch = CIImage(color: CIColor(red: 0.01, green: 0.01, blue: 0.01, alpha: 1, colorSpace: CameraColor.working)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        for k in stride(from: 3200, through: 6400, by: 200) {
+            let response = bank.response(at: Float(k))
+            for y: Float in [0.001, 0.01, 0.18, 0.9, 1] {
+                #expect(abs(log2(response.luminance(y) / y)) <= 1.5001)
+            }
+            let gpu = rgb(try response.applying(to: patch), x: 4, y: 4)[1]
+            #expect(abs(log2(gpu / response.luminance(0.01))) < 0.003)
+        }
+    }
+
+    @Test func multipleSettledDialTurnsReconcileWithTheSameRAWResponse() throws {
+        func ramp(_ span: Float) -> [SIMD3<Float>] {
+            (0..<256).map { SIMD3(repeating: 0.18 * exp2($0.isMultiple(of: 2) ? span : -span)) }
+        }
+        let match = CameraPreviewResponse.fit(video: ramp(1.4), raw: ramp(2), previous: .identity)
+        let inverse = try #require(match?.response)
+        for path: [Float] in [[0, 2], [0, 1, 2], [0, -1, -2], [0, 1, 2, 1], [0, -1, 0, 1],
+                              [0, 0.2, 0.4, 0.6, 0.8, 1]] {
+            var exposure = CameraPreviewExposure()
+            for (i, stops) in path.enumerated() {
+                let level = Float(0.18) * exp2(0.7 * stops)
+                let meter = CameraMeter(seconds: exp2(Double(stops)) / 250)
+                let light = Array(repeating: level, count: 256)
+                // Multiple video frames during a single turn, then a settled frame.
+                for time in [0.0, 0.1, 0.6] {
+                    exposure.observe(light: light, meter: meter, time: Double(i) + time)
+                }
+            }
+            let expected = try #require(path.last)
+            #expect(abs(exposure.correction - 0.3 * expected) < 0.002)
+            let turn = try #require(exposure.turn)
+            #expect(abs(turn.remaining(exposure.correction, with: inverse)) < 0.002)
+            exposure.adopt(inverse)
+            #expect(abs(exposure.correction) < 0.002)
+        }
+
+        // The second turn is entirely beyond the inverse's upper endpoint.
+        // Only the first 0.3 EV is restored by the curve after reframing.
+        var moved = CameraPreviewExposure()
+        func sample(time: Double, dial: Float, light: Float) {
+            let levels = Array(repeating: Float(0.18) * exp2(light), count: 256)
+            moved.observe(light: levels, meter: CameraMeter(seconds: exp2(Double(dial)) / 250), time: time)
+        }
+        sample(time: 0, dial: 0, light: -1)
+        sample(time: 0.1, dial: 1, light: -0.3)
+        sample(time: 0.8, dial: 1, light: 1.5)
+        sample(time: 0.9, dial: 2, light: 2.2)
+        let still = try #require(moved.turn?.remaining(moved.correction, with: inverse))
+        #expect(abs(still - 0.3) < 0.002)
+        moved.adopt(inverse)
+        moved.adopt(inverse)
+        #expect(abs(moved.correction - still) < 0.002)
+    }
+
+    @Test func finderResponseRecoversContrastWithoutChangingGrayOrLearningClipping() throws {
+        var video = [SIMD3<Float>](), linear = [SIMD3<Float>]()
+        for i in 0..<256 {
+            let level = Float(0.18) * exp2(Float(i % 16 - 8) / 4)
+            let c: SIMD3<Float> = switch (i / 16) % 4 {
+            case 0: SIMD3(1.2, 1, 0.7)
+            case 1: SIMD3(0.8, 1, 0.8)
+            case 2: SIMD3(0.7, 1, 1.25)
+            default: SIMD3(repeating: 1)
+            }
+            let normalized = c / simd_dot(c, SIMD3(0.2627002, 0.6779981, 0.0593017))
+            video.append((normalized * 0.85 + 0.15) * (0.18 * pow(level / 0.18, 0.7)))
+            linear.append(normalized * (level / 4))
+        }
+        let estimate = try #require(CameraPreviewResponse.fit(video: video, raw: linear, previous: .identity))
+        let response = try #require(estimate.response)
+        #expect(abs(estimate.ev - 2) < 0.01)
+        #expect(abs(response.luminance(0.18) - 0.18) < 0.0001)
+        let accurate = try #require(CameraPreviewResponse.fit(video: linear, raw: linear, previous: response)?.response)
+        #expect(simd_distance(accurate.applying(to: linear[12]), linear[12]) < 0.0001)
+        // A grey wedge has no evidence about chroma. It must not erase the
+        // learned correction just because it can validate contrast.
+        let wedge = (0..<256).map { SIMD3<Float>(repeating: $0.isMultiple(of: 2) ? 0.09 : 0.36) }
+        let neutral = try #require(CameraPreviewResponse.fit(video: wedge, raw: wedge, previous: response)?.response)
+        #expect(simd_distance(neutral.applying(to: video[8]), response.applying(to: video[8])) < 0.0001)
+        for i in [4, 8, 12, 24, 44, 56] {
+            let f = video[i], expected = linear[i] * 4
+            let result = response.applying(to: f)
+            #expect(simd_distance(result, expected) < 0.012)
+            let colour = CIColor(red: CGFloat(f.x), green: CGFloat(f.y), blue: CGFloat(f.z), alpha: 1,
+                                 colorSpace: CameraColor.working)!
+            let image = CIImage(color: colour).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+            let pixel = rgb(try response.applying(to: image), x: 4, y: 4)
+            #expect(simd_distance(SIMD3(pixel[0], pixel[1], pixel[2]), result) < 0.002)
+        }
+        let white = Array(repeating: SIMD3<Float>(repeating: 1), count: 256)
+        #expect(CameraPreviewResponse.fit(video: white, raw: linear, previous: .identity) == nil)
+        #expect(CameraPreviewResponse.fit(video: video, raw: linear.reversed(), previous: .identity) == nil)
+        var calibration = CameraPreviewResponse.Calibration()
+        calibration.record(response, kelvin: 3200)
+        #expect(calibration.response(at: 3200) == response)
+        #expect(calibration.response(at: 6500) == .identity)
+        calibration.record(.identity, kelvin: 6400)
+        let between = calibration.response(at: 4500).luminance(0.36)
+        #expect(between > 0.36 && between < response.luminance(0.36))
+
+        // A full stop at the shutter appears as 0.7 stops in video. The
+        // inverse curve and the temporary manual gain must not both restore it.
+        var manual = CameraPreviewExposure()
+        let short = CameraMeter(seconds: 1 / 250)
+        let long = CameraMeter(seconds: 1 / 125)
+        let gray = Array(repeating: Float(0.18), count: 256)
+        manual.observe(light: gray, meter: short, time: 0)
+        manual.observe(light: Array(repeating: 0.292411, count: 256), meter: long, time: 0.1)
+        #expect(abs(manual.correction - 0.3) < 0.002)
+        var held = manual
+        held.observe(light: gray, meter: long, time: 0.2)
+        held.adopt(response)
+        #expect(abs(held.correction - 1) < 0.002)
+        manual.adopt(response)
+        #expect(abs(manual.correction) < 0.002)
+        #expect(abs(response.luminance(0.292411) * exp2(manual.correction) - 0.36) < 0.001)
+    }
+
+    @Test func calibratedFinderSharesItsLightWithMeterHistogramAndIlluminantMap() throws {
+        // A one-stop change in the encoded preview corresponds to two
+        // scene stops. Sample the two halves independently before averaging.
+        let preview = (0..<256).map { SIMD3<Float>(repeating: $0 % 2 == 0 ? 0.09 : 0.36) }
+        let linear = (0..<256).map { SIMD3<Float>(repeating: $0 % 2 == 0 ? 0.045 : 0.72) }
+        let response = try #require(CameraPreviewResponse.fit(video: preview, raw: linear, previous: .identity)?.response)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 96, 96, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &storage) == kCVReturnSuccess)
+        let buffer = try #require(storage)
+        CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, CameraColor.display, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+        try #require(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
+        let pixels = CVPixelBufferGetBaseAddress(buffer)!
+        for y in 0..<96 {
+            let row = pixels.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<96 { row[x] = x < 48 ? 0xFF555555 : 0xFFA2A2A2 }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let input = CIImage(cvPixelBuffer: buffer)
+        let calibrated = try response.applying(to: input)
+        let a = rgb(calibrated, x: 12, y: 12)[1]
+        let b = rgb(calibrated, x: 72, y: 12)[1]
+        let area = CameraSampleMeter(region: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let reading = try #require(area.reading(buffer, previewCorrection: -1, response: response))
+        #expect(abs(reading.level - (a + b) / 4) < 0.002 && !reading.saturated)
+        let survey = try #require(CameraSampleMeter.sceneSamples(buffer, count: 2, response: response))
+        #expect(abs(survey[0].y - a) < 0.002 && abs(survey[1].y - b) < 0.002)
+        #expect(survey[1].w < 0.4 && b > 0.7)
+        let frame = CameraFrame(image: calibrated, rotation: 0, meter: CameraMeter(), quality: .normal, sensor: buffer,
+                                previewCorrection: 0, systemExposureOffset: 0, response: response)
+        let histogram = try #require(CameraHistogram(frame: frame, recipe: recipe(), filmOffset: 0))
+        let peaks = histogram.bins.indices.filter { histogram.bins[$0] == 1 }
+        try #require(peaks.count == 2)
+        #expect(peaks[1] - peaks[0] == 8)
     }
 
     @Test func exposureBridgePreservesManualChangesHighlightsAndRejectsAnUnrelatedScene() throws {
@@ -897,6 +1707,53 @@ struct FilmCameraTests {
         }
     }
 
+    @Test func singlePixelLampPreservesEnergyAcrossReflectionGridPhases() throws {
+        var settings = recipe(.cine800t)
+        settings.whiteBalanceKelvin = 3200
+        guard case .spectral(let film) = try FilmStockResponse.response(for: settings).development else {
+            Issue.record("Missing spectral model")
+            return
+        }
+        // A constant vertical line allows us to sum one row. Include the
+        // two-stage grid used by large stills as well as the finder grid.
+        let strip = CGRect(x: 0, y: 0, width: 512, height: 128)
+        let black = CIImage(color: .black).cropped(to: strip)
+        let row = CGRect(x: 0, y: 64, width: 512, height: 1)
+        let cases: [(CGFloat, FinderQuality)] = [
+            (800, .minimum), (1100, .reduced), (1280, .normal), (2048, .finalPhoto), (4096, .finalPhoto)
+        ]
+        for (shortSide, quality) in cases {
+            var native: [Float] = [], boosted: [Float] = []
+            for phase in 0..<8 {
+                let x = 256 + phase
+                let line = CIImage(color: .white).cropped(to: CGRect(x: x, y: 0, width: 1, height: 128))
+                let layers = try film.exposeScene(line.composited(over: black), recipe: settings)
+                let incident = rgb(layers, x: CGFloat(x), y: 64)[0]
+                for clipped in [false, true] {
+                    let result = try film.reflected(layers, stock: settings.stock, shortSide: shortSide,
+                                                    quality: quality, clipped: clipped)
+                    var pixels = [SIMD4<Float>](repeating: .zero, count: 512)
+                    context.render(result, toBitmap: &pixels, rowBytes: 512 * MemoryLayout<SIMD4<Float>>.stride,
+                                   bounds: row, format: .RGBAf, colorSpace: CameraColor.working)
+                    let energy = pixels.reduce(Float(0)) { $0 + $1.x }
+                    #expect(energy - pixels[x].x > 0.001)
+                    if clipped {
+                        boosted.append(energy)
+                    } else {
+                        #expect(abs(energy - incident) < 0.002)
+                        native.append(energy)
+                    }
+                }
+            }
+            for values in [native, boosted] {
+                let low = try #require(values.min())
+                let high = try #require(values.max())
+                #expect(high < low * 1.02)
+            }
+            #expect(boosted[0] > native[0] * 1.1)
+        }
+    }
+
     @Test func brightRedEdgeSpreadsLocallyAndPreviewPressureCannotReduceAnExport() throws {
         var motion = FinderMotion()
         var cadence = NegativeFrameCadence()
@@ -969,11 +1826,307 @@ struct FilmCameraTests {
         }
     }
 
+    @Test func spectralLayersPreserveSceneLightThroughDevelopment() throws {
+        // Independent spektrafilm taps at linear BT.2020 (0.35, 0.12, 0.05).
+        // First triplet is layer exposure relative to white. The second is
+        // the fully rendered result with spatial effects and grain disabled.
+        let patches: [(FilmStock, SIMD3<Float>, SIMD3<Float>)] = [
+            (.gold200, [0.42556, 0.09523, 0.05279], [0.29117, 0.06414, 0.01347]),
+            (.ultramax400, [0.43171, 0.10117, 0.05295], [0.29361, 0.07842, 0.01913]),
+            (.e100, [0.43189, 0.11397, 0.05294], [0.28382, 0.11203, 0.02803]),
+            (.portra400, [0.40326, 0.09325, 0.05303], [0.28077, 0.06937, 0.01708]),
+            (.ektar100, [0.42140, 0.09617, 0.05273], [0.27023, 0.05480, 0.01211]),
+            (.c200, [0.39660, 0.10701, 0.05325], [0.32447, 0.06612, 0.01673]),
+            (.fuji400, [0.43171, 0.10117, 0.05295], [0.30099, 0.06859, 0.01751]),
+            (.xtra400, [0.38426, 0.10556, 0.05284], [0.32200, 0.05932, 0.01568]),
+            (.provia100f, [0.43273, 0.12013, 0.05250], [0.32023, 0.12516, 0.03735]),
+            (.cine50d, [0.42439, 0.10263, 0.05272], [0.25863, 0.08505, 0.01285]),
+            (.cine400d, [0.43222, 0.10174, 0.05303], [0.25346, 0.07979, 0.01224]),
+            (.cine800t, [0.35058, 0.09275, 0.04671], [0.22157, 0.07129, 0.01044])
+        ]
+        let rect = CGRect(x: 0, y: 0, width: 48, height: 32)
+        func flat(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CIImage {
+            CIImage(color: CIColor(red: r, green: g, blue: b, alpha: 1, colorSpace: CameraColor.working)!).cropped(to: rect)
+        }
+        func read(_ image: CIImage) -> SIMD3<Float> { SIMD3(rgb(image, x: 20, y: 12)) }
+        // The same direct pipeline taps after applying the published
+        // neutral strips and the FUJIFILM 400 sensitivity and base.
+        let registered: [(FilmStock, SIMD3<Float>, SIMD3<Float>)] = [
+            (.gold200, [0.42556, 0.09523, 0.05279], [0.28867, 0.06199, 0.01343]),
+            (.portra400, [0.40326, 0.09325, 0.05303], [0.28031, 0.06737, 0.01699]),
+            (.fuji400, [0.54200, 0.10399, 0.05459], [0.32559, 0.05501, 0.01643]),
+            (.c200, [0.39660, 0.10701, 0.05325], [0.32294, 0.06309, 0.01575]),
+            (.xtra400, [0.38426, 0.10556, 0.05284], [0.31289, 0.05961, 0.01476])
+        ]
+        for (i, patch) in (patches + registered).enumerated() {
+            let (stock, exposure, expected) = patch
+            var request = recipe(stock)
+            if i < patches.count { request.registration = nil }
+            let response = try FilmStockResponse.response(for: request)
+            guard case .spectral(let film) = response.development else {
+                Issue.record("Missing V4 emulsion for \(stock)")
+                continue
+            }
+            let light = try film.layerExposure(flat(0.35, 0.12, 0.05))
+            let low = read(light) * 12
+            let high = try read(film.layerExposure(flat(5.6, 1.92, 0.8))) * (12.0 / 16)
+            let dyes = try film.develop(light, shortSide: 1, quality: .minimum, contextSpace: CameraColor.working)
+            let print = try response.linearPrint(dyes, contextSpace: CameraColor.working)
+            let rendered = try read(FilmLayers.displayLight(print, silver: false))
+            for c in 0..<3 {
+                #expect(abs(low[c] - exposure[c]) < 0.001, "\(stock): \(low) vs \(exposure)")
+                #expect(abs(high[c] - low[c]) < 0.001, "Super-white \(stock): \(high) vs \(low)")
+                #expect(abs(rendered[c] - expected[c]) < 0.004, "\(stock): \(rendered) vs \(expected)")
+            }
+            // A red record changes the neighbouring green record by
+            // inhibition even with no optical halo. Slides invert the sign.
+            let dark = flat(0.002, 0.015, 0.015)
+            let edge = flat(0.05, 0.015, 0.015).cropped(to: CGRect(x: 0, y: 0, width: 20, height: 32))
+                .composited(over: dark)
+            let spatial = try read(film.develop(edge, shortSide: 1200, quality: .normal, contextSpace: CameraColor.working))
+            let local = try read(film.develop(edge, shortSide: 1200, quality: .minimum, contextSpace: CameraColor.working))
+            let slide = stock == .e100 || stock == .provia100f
+            #expect(slide ? spatial.y > local.y + 0.0005 : spatial.y < local.y - 0.0005, "\(stock): \(spatial) \(local)")
+        }
+        let bright = try read(FilmLayers.displayLight(flat(2, 2, 2), silver: false))
+        let white = try read(FilmLayers.displayLight(flat(1, 1, 1), silver: false))
+        #expect(bright.y > white.y && bright.y <= 1)
+        // Check the neutral-axis shortcut against the complete viewing
+        // transform, including the toe and the bright end of silver paper.
+        let luminance = SIMD3<Float>(CameraColor.rec2020ToXYZ.transpose[1])
+        for value in [CGFloat(0.004), 0.018, 0.18, 0.56, 0.813] {
+            let gray = flat(value, value, value)
+            let full = try read(FilmLayers.displayLight(gray, silver: false))
+            let silver = try read(FilmLayers.displayLight(gray, silver: true))
+            #expect(silver.x == silver.y && silver.y == silver.z)
+            #expect(abs(silver.x - (full * luminance).sum()) < 0.001)
+        }
+    }
+
+    @Test func metamerProjectionFollowsLightWithoutMovingGrayOrApplyingGlassTwice() throws {
+        let rect = CGRect(x: 0, y: 0, width: 48, height: 32)
+        func flat(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CIImage {
+            CIImage(color: CIColor(red: r, green: g, blue: b, alpha: 1, colorSpace: CameraColor.working)!).cropped(to: rect)
+        }
+        func read(_ image: CIImage) -> SIMD3<Float> { SIMD3(rgb(image, x: 20, y: 12)) * 12 }
+        var request = recipe(.gold200)
+        // Archived V4 jobs have only the global metamer atlas.
+        request.lightField = nil
+        let response = try FilmStockResponse.response(for: request)
+        guard case .spectral(let film) = response.development else {
+            Issue.record("Missing spectral exposure")
+            return
+        }
+        let patch = flat(0.35, 0.12, 0.05)
+        // Offline float64 reference at opposite ends of the temperature
+        // axis and on the two sides of the 4000 K banded-source mixture.
+        let anchors: [(Float, Float, SIMD3<Float>)] = [
+            (2856, 0, [0.41486, 0.08581, 0.04996]),
+            (4000, 0, [0.42196, 0.08959, 0.05317]),
+            (4000, 0.01, [0.41869, 0.08539, 0.05160]),
+            (7500, 0.0032, [0.43454, 0.09593, 0.05522])
+        ]
+        for (kelvin, duv, expected) in anchors {
+            request.spectralLight = FilmIllumination(kelvin: kelvin, duv: duv)
+            let value = try read(film.exposeScene(patch, recipe: request))
+            let high = try read(film.exposeScene(flat(5.6, 1.92, 0.8), recipe: request))
+            let gray = try read(film.exposeScene(flat(0.18, 0.18, 0.18), recipe: request))
+            for c in 0..<3 {
+                #expect(abs(value[c] - expected[c]) < 0.0015, "\(kelvin) \(duv) \(value) vs \(expected)")
+                #expect(abs(high[c] / 16 - value[c]) < 0.0005)
+                #expect(abs(gray[c] - 0.18) < 0.0005)
+            }
+        }
+        request.lightField = .uniform
+        let target = FilmIllumination(kelvin: 2856, duv: 0)
+        var two = FilmIllumination.daylight
+        var one = two
+        one.follow(target, elapsed: 0.1)
+        two.follow(target, elapsed: 0.05)
+        two.follow(target, elapsed: 0.05)
+        #expect(two.position < FilmIllumination.daylight.position && two.position > target.position)
+        #expect(abs(two.position - one.position) < 0.00001)
+        request.spectralLight = two
+        request.tint = 65
+        request.pro = .init(filter: .blue80A, autoCorrectScan: true)
+        let unattenuated = try read(film.exposeScene(patch, recipe: request))
+        request.pro?.nd = .nd64
+        let dimmed = try read(film.exposeScene(patch, recipe: request))
+        let card = flat(0.18, 0.18, 0.18)
+        let metered = try read(film.layerExposure(CameraColor.adaptedLight(card, recipe: request)))
+        let real = try read(film.exposeScene(card, recipe: request))
+        for c in 0..<3 {
+            #expect(abs(unattenuated[c] - 64 * dimmed[c]) < 0.0005)
+            #expect(abs(real[c] - metered[c]) < 0.00001)
+        }
+    }
+
+    @Test func narrowLampResponseMovesWeakRecordsTowardSpectralIntegration() throws {
+        // N Ohta cyan/yellow under LED-RGB1 and blue under D65. The target
+        // is a direct spectral integral. The broad source needs a much
+        // smaller red-record correction than the narrow emitter.
+        let led = FilmIllumination(kelvin: 2840, duv: 0.004267)
+        let day = FilmIllumination(kelvin: 6503, duv: 0.003212)
+        let cases: [(FilmStock, FilmIllumination, SIMD3<Float>, Int, Float, Float)] = [
+            (.e100, led, [0.026239, 0.230691, 0.356682], 0, 0.073746, 0.25),
+            (.ektar100, led, [0.806622, 0.599144, 0.179218], 2, 0.066791, 0.25),
+            (.e100, day, [0.046220, 0.049355, 0.281571], 0, 0.041404, 0.05)
+        ]
+        for (stock, lamp, colour, channel, target, improvement) in cases {
+            var options = recipe(stock)
+            options.spectralLight = lamp
+            let response = try FilmStockResponse.response(for: options)
+            guard case .spectral(let film) = response.development else {
+                Issue.record("Missing spectral model")
+                continue
+            }
+            func sample(_ gain: Float) throws -> Float {
+                let v = colour * gain
+                let source = CIImage(color: CIColor(red: CGFloat(v.x), green: CGFloat(v.y), blue: CGFloat(v.z),
+                                                    alpha: 1, colorSpace: CameraColor.working)!)
+                    .cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+                return try rgb(film.exposeScene(source, recipe: options), x: 7, y: 7)[channel] * 12
+            }
+            let mixed = try sample(1)
+            #expect(abs(try sample(8) / 8 - mixed) < 0.001)
+            options.lightField = nil
+            let previous = try sample(1)
+            #expect(abs(log2(mixed / target)) < abs(log2(previous / target)) - improvement)
+        }
+    }
+
+    @Test func mixedWhiteRetainsTheIncidentPowerOfBothLamps() throws {
+        // The same 38% diffuser lit separately by LED-RGB1 and D65.
+        // Both lights contribute equal Y to the global camera white.
+        let warm = SIMD3<Float>(0.460251, 0.368212, 0.160784)
+        let cool = SIMD3<Float>(0.299749, 0.391788, 0.599216)
+        let n = FilmLightField.side * 2
+        var values = (0..<(n * n)).map { $0 % n < n / 2 ? warm : cool }
+        // A small white patch has the same illuminant as the right panel.
+        // Its blue value exceeds diffuse white without being a blue lamp.
+        for y in 14..<18 {
+            for x in 44..<48 { values[y * n + x] = cool * 2.4 }
+        }
+        var tracker = FilmLightTracker()
+        let map = tracker.measure(values, rotation: 0, kelvin: 4086, duv: -0.001985, now: 0)
+        var options = recipe(.e100)
+        options.spectralLight = FilmIllumination(kelvin: 4086, duv: -0.001985)
+        options.lightField = map
+        let restored = try JSONDecoder().decode(PhotoRecipe.self, from: JSONEncoder().encode(options))
+        #expect(restored == options)
+        let response = try FilmStockResponse.response(for: restored)
+        guard case .spectral(let film) = response.development else {
+            Issue.record("Missing spectral model")
+            return
+        }
+        let pixels = values.map { SIMD4<Float>($0, 1) }
+        let source = CIImage(bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: n * 16,
+                             size: CGSize(width: n, height: n), format: .RGBAf, colorSpace: nil)
+        let layers = try film.exposeScene(source, recipe: restored)
+        let left = SIMD3<Float>(rgb(layers, x: 12, y: 30)) * 12
+        let right = SIMD3<Float>(rgb(layers, x: 52, y: 30)) * 12
+        let bright = SIMD3<Float>(rgb(layers, x: 45, y: 48)) * 12
+        // E100 layer integrals with the common incident white as reference.
+        let expected = SIMD3<Float>(0.537382, 0.337433, 0.116222)
+        for c in 0..<3 {
+            #expect(abs(left[c] - expected[c]) < 0.04)
+            #expect(abs(left[c] + right[c] - 0.76) < 0.01)
+            #expect(abs(bright[c] / 2.4 - right[c]) < 0.005)
+        }
+        // Average a fixed area of each side after the complete film and
+        // print path. Grain has different pixel coverage at each tier.
+        let frame = source.transformed(by: .init(scaleX: 30, y: 20))
+        let renderer = FilmPhotoRenderer()
+        let photo = try renderer.image(frame, recipe: restored, quality: .finalPhoto)
+        func patch(_ image: CIImage, at x: CGFloat) -> [Float] {
+            let region = CGRect(x: (x - 0.06) * image.extent.width, y: 0.44 * image.extent.height,
+                                width: 0.12 * image.extent.width, height: 0.12 * image.extent.height)
+            let average = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: region)])
+            return rgb(average, x: 0, y: 0)
+        }
+        for tier in [FinderQuality.normal, .reduced, .minimum] {
+            let finder = try renderer.finderImage(frame, recipe: options, quality: tier)
+            for x in [CGFloat(0.25), 0.75] {
+                #expect(zip(patch(finder, at: x), patch(photo, at: x)).allSatisfy { abs($0 - $1) < 0.01 })
+            }
+        }
+        let wall = [SIMD3<Float>](repeating: [0.65, 0.08, 0.04], count: n * n)
+        let flat = tracker.measure(wall, rotation: 0, kelvin: 4086, duv: -0.001985, now: 0.2)
+        #expect(flat == .uniform)
+    }
+
+    @Test func spatialLightFollowsTheUnmirroredGateAndRejectsDisplacedSources() throws {
+        let n = FilmLightField.side
+        let lamp = SIMD3<Float>(0.96, 0.16, 0.10)
+        var values = [SIMD3<Float>]()
+        for y in 0..<(2 * n) {
+            for x in 0..<(2 * n) {
+                let wall: SIMD3<Float> = x < n ? [0.40, 0.26, 0.12] : [0.17, 0.26, 0.39]
+                values.append(x / 2 == 10 && y / 2 == 12 ? lamp : wall)
+            }
+        }
+        var tracker = FilmLightTracker()
+        let field = tracker.measure(values, rotation: 0, kelvin: 4800, duv: 0, now: 1)
+        let vertical = tracker.measure(values, rotation: 90, kelvin: 4800, duv: 0, now: 2)
+        let controls = [UInt8](field.pixels)
+        try #require(controls.count == n * n * 8)
+        #expect(controls[4 * (12 * n + 10) + 3] > 120)
+        #expect(controls[4 * (12 * n + 5) + 3] == 0)
+        #expect(controls[4 * (15 * n + 5)] < controls[4 * (15 * n + 26)])
+        #expect(vertical.pixels[4 * (10 * n + 19) + 3] > 120)
+        var options = recipe(.gold200)
+        options.aspect = .square
+        options.cropZoom = 2
+        options.lightField = field.framed(size: CGSize(width: 640, height: 640), recipe: options)
+        let restored = try JSONDecoder().decode(PhotoRecipe.self, from: JSONEncoder().encode(options))
+        #expect(restored.lightField == options.lightField)
+        let response = try FilmStockResponse.response(for: restored)
+        guard case .spectral(let film) = response.development else {
+            Issue.record("Missing spectral model")
+            return
+        }
+        let gate = CGRect(x: 7, y: 5, width: 16, height: 16)
+        let source = CIImage(color: CIColor(red: CGFloat(lamp.x), green: CGFloat(lamp.y), blue: CGFloat(lamp.z),
+                                            alpha: 1, colorSpace: CameraColor.working)!).cropped(to: gate)
+        let light = try film.exposeScene(source, recipe: restored, gate: gate)
+        let lit = rgb(light, x: 9, y: 16)
+        let other = rgb(light, x: 20, y: 16)
+        #expect(zip(lit, other).contains { abs($0 - $1) > 0.0001 })
+        // A manual exposure correction changes the finder, but the guide
+        // was sampled before it. Do not mistake this for a displaced lamp.
+        var brighter = options
+        brighter.lightField = field.framed(size: CGSize(width: 640, height: 640), recipe: options, previewCorrection: 4)
+        let adjusted = source.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 4])
+        let high = try film.exposeScene(adjusted, recipe: brighter, gate: gate)
+        #expect(zip(lit, rgb(high, x: 9, y: 16)).allSatisfy { abs($0 - $1 / 16) < 0.00005 })
+        // A stationary lamp may be several stops brighter in the RAW even
+        // after the midtones have been matched. The saved guide is SDR.
+        var raw = restored
+        raw.signal = .proRAW
+        let highlight = try film.exposeScene(adjusted, recipe: raw, gate: gate)
+        #expect(zip(lit, rgb(highlight, x: 9, y: 16)).allSatisfy { abs($0 - $1 / 16) < 0.00005 })
+        let dark = source.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -4])
+        let dimmed = try film.exposeScene(dark, recipe: raw, gate: gate)
+        raw.lightField = .uniform
+        let unlit = try film.exposeScene(dark, recipe: raw, gate: gate)
+        #expect(zip(rgb(dimmed, x: 9, y: 16), rgb(unlit, x: 9, y: 16)).allSatisfy { abs($0 - $1) < 0.00001 })
+        options.mirror = true
+        let flip = try film.exposeScene(source, recipe: options, gate: gate)
+        #expect(zip(lit, rgb(flip, x: 20, y: 16)).allSatisfy { abs($0 - $1) < 0.00005 })
+        let changed = CIImage(color: CIColor(red: 0.02, green: 0.16, blue: 0.9, alpha: 1,
+                                             colorSpace: CameraColor.working)!).cropped(to: gate)
+        let displaced = try rgb(film.exposeScene(changed, recipe: restored, gate: gate), x: 9, y: 16)
+        options.lightField = .uniform
+        let plain = try rgb(film.exposeScene(changed, recipe: options, gate: gate), x: 9, y: 16)
+        #expect(zip(displaced, plain).allSatisfy { abs($0 - $1) < 0.00005 })
+    }
+
     @Test func goldNegativeKeepsDyesSeparateFromThePaper() throws {
-        let request = recipe()
+        var request = recipe()
+        request.process = .densityGrain
         let response = try FilmStockResponse.response(for: request)
         guard case .negative(let film) = response.development else {
-            Issue.record("New GOLD 200 shots must use the negative before printing")
+            Issue.record("V3 GOLD 200 must retain the archived layer and print tables")
             return
         }
         let rect = CGRect(x: 0, y: 0, width: 16, height: 16)
@@ -1087,7 +2240,8 @@ struct FilmCameraTests {
     }
 
     @Test func goldLayerReflectionAndDevelopmentHaveDifferentSpatialEffects() throws {
-        let request = recipe()
+        var request = recipe()
+        request.process = .densityGrain
         let response = try FilmStockResponse.response(for: request)
         guard case .negative(let film) = response.development else {
             Issue.record("Missing GOLD 200 layers")
@@ -1154,7 +2308,8 @@ struct FilmCameraTests {
                 var saved = recipe(stock)
                 saved.process = .layered
                 let old = try FilmStockResponse.response(for: saved)
-                let current = try FilmStockResponse.response(for: recipe(stock))
+                saved.process = .densityGrain
+                let current = try FilmStockResponse.response(for: saved)
                 guard case .combined = old.development, case .density(let develop) = current.development else {
                     Issue.record("Wrong development version for \(stock)")
                     continue
@@ -1180,17 +2335,22 @@ struct FilmCameraTests {
         }
         #expect(colors.count == FilmStock.allCases.count)
 
-        // Equal BT.2020 luminance below the halation threshold must give
-        // the same silver exposure and grain, even on very different hues.
-        func silver(_ red: CGFloat, _ green: CGFloat) throws -> [Float] {
+        // V3 projects Y. V4 exposes the panchromatic record using the
+        // spectral sensitivity, so these equal-Y stimuli must separate.
+        func silver(_ red: CGFloat, _ green: CGFloat, process: PhotoRecipe.Process = .densityGrain) throws -> [Float] {
             let patch = CIImage(color: CIColor(red: red, green: green, blue: 0, alpha: 1,
                                                colorSpace: CameraColor.working)!).cropped(to: raw.extent)
-            let print = try renderer.image(patch, recipe: recipe(.triX400), quality: .finalPhoto)
+            var options = recipe(.triX400)
+            options.process = process
+            let print = try renderer.image(patch, recipe: options, quality: .finalPhoto)
             return rgb(print, x: 80, y: 90)
         }
         let redSilver = try silver(0.3, 0)
         let greenSilver = try silver(0, 0.3 * 0.262700212 / 0.677998072)
         #expect(zip(redSilver, greenSilver).allSatisfy { abs($0 - $1) < 0.0005 }, "\(redSilver) vs \(greenSilver)")
+        let redV4 = try silver(0.3, 0, process: .spectral)
+        let greenV4 = try silver(0, 0.3 * 0.262700212 / 0.677998072, process: .spectral)
+        #expect(redV4[0] > greenV4[0] + 0.01)
 
         // Keep the gate below every preview limit. The same field at the
         // same resolution survives load shedding and slider adjustments.
@@ -1269,6 +2429,16 @@ struct FilmCameraTests {
             let photo = try renderer.image(flat, recipe: request, quality: .finalPhoto)
             expectMatchingGrain(preview, photo, x: 48, bin: bin, context: half,
                                 space: CameraColor.working, label: String(describing: quality))
+            // Neutral cards bypass the metamer correction. Exercise a coloured
+            // surface between temperature planes with the same frozen prior.
+            var lit = request
+            lit.spectralLight = FilmIllumination(kelvin: 4480, duv: 0.005)
+            let colour = CIImage(color: CIColor(red: 0.28, green: 0.16, blue: 0.12, alpha: 1,
+                                                 colorSpace: CameraColor.working)!).cropped(to: flat.extent)
+            let litFinder = try renderer.finderImage(colour, recipe: lit, quality: quality)
+            let litPrint = try renderer.image(colour, recipe: lit, quality: .finalPhoto)
+            expectMatchingGrain(litFinder, litPrint, x: 48, bin: bin, context: half,
+                                space: CameraColor.working, label: "\(stock) \(quality) coloured surface")
         }
     }
 
@@ -1525,6 +2695,36 @@ struct FilmCameraTests {
         #expect(square.outer.width == phone.width)
         #expect(abs(square.image.width - phone.width * 24 / 25.4) < 1e-9)
         #expect(abs(square.image.height - square.image.width) < 1e-9)
+        // On its side the phone keeps the picture in place, and the histogram
+        // on the same film edge, which now runs below the photo.
+        for screen in [CGSize(width: 375, height: 612), phone, CGSize(width: 440, height: 744)] {
+            for aspect in PhotoAspect.allCases {
+                for edges in [FilmEdgePosition.automatic, .leftRight, nil] {
+                    let fitted = CameraGate(in: CGSize(width: screen.height - reserve, height: screen.width),
+                                            aspect: aspect, portrait: false, edges: edges)
+                    let place = CameraPlacement(picture: fitted.outer.width, in: screen.height, shutterBelow: true)
+                    let space = CGSize(width: screen.height - place.top - place.bottom, height: screen.width)
+                    let gate = CameraGate(in: space, aspect: aspect, portrait: false, edges: edges)
+                    let histogram = CameraHistogramPlacement(sideways: gate, outside: place.top, in: space)
+                    let photo = gate.image.insetBy(dx: 0.01, dy: 0.01)
+                    // Only an unframed 3:2 or 4:3 photo leaves no room below or beside it.
+                    // The histogram then takes a slim strip of its lower edge.
+                    let clear = edges != nil || (aspect != .classic && aspect != .standard)
+                    #expect(histogram.coversEdge == clear && histogram.frame.intersects(photo) != clear)
+                    #expect(clear || (histogram.axis == .horizontal && histogram.frame.height == 44))
+                    #expect(histogram.frame.minX >= -place.top && max(histogram.frame.width, histogram.frame.height) > 200)
+                    if histogram.axis == .horizontal { #expect(histogram.frame.maxY == screen.width) }
+                    guard edges == .automatic else { continue }
+                    let upright = CameraGate(in: screen, aspect: aspect, portrait: true, edges: edges, controlsHeight: reserve)
+                    let top = CameraPlacement(picture: upright.outer.height, in: screen.height, shutterBelow: true).top
+                    let portrait = CameraHistogramPlacement(gate: upright, top: top, in: screen, shutterBelow: true,
+                                                            dialsHeight: reserve).frame
+                    #expect(histogram.axis == .horizontal && histogram.frame.width == portrait.height)
+                    #expect(abs(place.top + histogram.frame.midX - portrait.midY) < 1)
+                    #expect(abs(histogram.frame.height - portrait.width) < 8)
+                }
+            }
+        }
         // The lens stops lie on the picture or below it, and never across its edge.
         // Above the shutter they rest next to it instead of floating between.
         for height in stride(from: 150.0, through: 700, by: 10) {
@@ -1615,6 +2815,7 @@ struct FilmCameraTests {
         #expect(initial.home == nil)
         #expect(initial.metering == .smart)
         #expect(!initial.autoCorrectScan)
+        #expect(initial.compensateReciprocity)
         #expect(initial.edgePosition == .automatic)
         #expect(!initial.plain && !initial.original && !initial.mirror && !initial.framePreview)
         #expect(initial.showHistogram && initial.highlightEV == 3 && initial.shadowEV == -6)
@@ -1633,6 +2834,7 @@ struct FilmCameraTests {
         initial.metering = .partial
         initial.stock = .cine800t
         initial.autoCorrectScan = true
+        initial.compensateReciprocity = false
         initial.tint = -27
         initial.edgePosition = .leftRight
         initial.format = .bayerRAW
@@ -1646,6 +2848,7 @@ struct FilmCameraTests {
         #expect(CameraPreferences(defaults: defaults).format == .proRAW)
         #expect(again.original && !again.plain && again.mirror)
         #expect(again.autoCorrectScan)
+        #expect(!again.compensateReciprocity)
         #expect(again.tint == -27 && again.recipe(portrait: true, front: true, signal: .proRAW, kelvin: 4100, seed: 2).tint == -27)
         #expect(!again.showHistogram && again.highlightEV == 8.0 / 3 && again.shadowEV == -10.0 / 3)
         defaults.set(-2, forKey: CameraPreference.highlightEV)
@@ -1722,6 +2925,60 @@ struct FilmCameraTests {
         #expect(relaunched.exposures["gold200"] == 2)
     }
 
+    @Test(arguments: [false, true])
+    func originalIsDurableWhileTheExposureMatchIsStillRunning(blockUpdate: Bool) async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: folder) }
+        let library = CameraAlbumProbe()
+        let queue = CameraDelivery(root: folder, library: library)
+        await queue.activate()
+        queue.suspend()
+        let data = try jpeg()
+        let request = recipe()
+        let measured = try CameraExposureReference(image: input(), recipe: request, context: context)
+        let archive = CameraPhotoArchive(root: folder)
+        let manifest = folder.appending(path: "rolls.json")
+        let recovery = folder.appending(path: "rolls-recovery.json")
+        let gate = AsyncStream.makeStream(of: Void.self)
+        defer { gate.continuation.finish() }
+        try #require(queue.beginCapture())
+        let capture = Task {
+            try await queue.accept(data, recipe: request, date: Date()) {
+                var probe = gate.stream.makeAsyncIterator()
+                _ = await probe.next()
+                return (measured, nil)
+            }
+        }
+        // Hold the optional probe open. The next shutter must already be
+        // usable, but the print worker cannot consume an unfinished recipe.
+        try await waitFor { !queue.reserving }
+        try #require(queue.canAccept && queue.busy && queue.pending.count == 1)
+        let accepted = try await capture.value
+        let snapshot = try JSONDecoder().decode(CameraPhotoArchive.Journal.self, from: Data(contentsOf: manifest))
+        let staged = try #require(snapshot.pending.first)
+        #expect(accepted == staged && queue.pending == [staged])
+        #expect(try await archive.originalData(staged) == data)
+        await queue.activate()
+        #expect(queue.activeJob == nil && library.attempts == 0)
+        queue.suspend()
+        if blockUpdate {
+            // A full volume after the original write must not create a second
+            // pending job or an in-memory copy waiting for another number.
+            try files.removeItem(at: recovery)
+            try files.createDirectory(at: recovery, withIntermediateDirectories: false)
+        }
+        gate.continuation.finish()
+        try await waitFor { !queue.busy }
+        let shot = try #require(queue.pending.first)
+        if blockUpdate { try files.removeItem(at: recovery) }
+        let recovered = try await archive.open()
+        #expect(recovered.pending == [shot] && shot.id == staged.id && queue.pending == [shot])
+        #expect(shot.recipe.finderLight == (blockUpdate ? nil : measured))
+        #expect(try await archive.originalData(shot) == data)
+        #expect(queue.position(.gold200).frame == 2 && queue.canAccept && !queue.waitingForStorage)
+    }
+
     @Test func projectSwitchIsolatesCountersAndKeepsQueuedShotsInTheirOriginalAlbum() async throws {
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let files = FileManager.default
@@ -1794,7 +3051,7 @@ struct FilmCameraTests {
         try await waitFor { restored.pending.isEmpty && !restored.busy }
         #expect(restored.currentProject == night && restored.projects == [previous, night])
         #expect(restored.album.map(\.id) == [first.id, second.id])
-        #expect(restored.album.map(\.stock) == [.cine50d, .gold200])
+        #expect(restored.album.map(\.look) == [.stock(.cine50d), .stock(.gold200)])
         #expect(restored.position(.gold200).frame == 2 && restored.position(.cine50d).frame == 2)
         try await restored.selectProject(previous.id)
         #expect(restored.position(.gold200).label == "002 · 01/36" && restored.position(.cine50d).label == "002 · 03/36")
@@ -1897,17 +3154,43 @@ struct FilmCameraTests {
         let preview = try FilmPhotoRenderer().preview(shot: shot, source: source, longEdge: 720)
         #expect(preview.width == 586 && preview.height == 338)
         #expect(try Data(contentsOf: source) == original)
-        #expect(try Set(files.contentsOfDirectory(atPath: folder.path)) == Set(retry.map(\.lastPathComponent)))
+        let inventory = folder.appending(path: "prints-v1.json")
+        #expect(try Set(files.contentsOfDirectory(atPath: folder.path)) == Set(retry.map(\.lastPathComponent) + [inventory.lastPathComponent]))
+
+        // Simulate an interrupted retry. One valid member cannot vouch for
+        // a truncated pair, and a partial inventory cannot authorize reuse.
+        let damaged = Data([0x01, 0x02])
+        try damaged.write(to: retry[1])
+        let rebuilt = try await CameraPhotoProcessor().render(shot, source: source)
+        #expect(rebuilt.count == 3 && rebuilt.last == source)
+        #expect(CIImage(contentsOf: rebuilt[1])?.extent == plain.extent)
+        try damaged.write(to: inventory)
+        try files.removeItem(at: rebuilt[0])
+        let recovered = try await CameraPhotoProcessor().render(shot, source: source)
+        #expect(CIImage(contentsOf: recovered[0])?.extent == framed.extent)
+        #expect(try Data(contentsOf: source) == original)
     }
 
     @Test func fourSaveCombinationsCommitOnlyOnceEachAndKeepOriginalBytes() async throws {
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let library = CameraAlbumProbe()
+        library.beforeAcknowledgement = {
+            // ImageIO review work must not delay the Photos request or leave a
+            // visible review while the transaction is still unconfirmed.
+            let bytes = try Data(contentsOf: folder.appending(path: "rolls.json"))
+            let journal = try JSONDecoder().decode(CameraPhotoArchive.Journal.self, from: bytes)
+            let id = try #require(journal.submitted.first)
+            let shot = try #require(journal.pending.first { $0.id == id })
+            #expect(shot.recipe.finderLight != nil)
+            let directory = folder.appending(path: id.uuidString)
+            #expect(!FileManager.default.fileExists(atPath: CameraAlbumPhoto.staged(in: directory, originalOnly: false).path))
+        }
         let background = CameraBackgroundProbe()
         let queue = CameraDelivery(root: folder, library: library, background: background)
         await queue.activate()
         let data = try jpeg()
+        let capture = CameraCapture(data: data, meter: CameraMeter(), finder: input())
         let base = queue.requiredBytes(width: 480, height: 360, recipe: recipe())
         var raw = recipe()
         raw.signal = .proRAW
@@ -1927,7 +3210,9 @@ struct FilmCameraTests {
                 // There must be no intervening suspension point before end.
                 #expect(background.ended == [UIBackgroundTaskIdentifier(rawValue: 1)])
             }
-            try await queue.accept(data, recipe: request, date: Date())
+            try await queue.accept(data, recipe: request, date: Date()) { [request] in
+                await FilmPhotoRenderer.captureReference(capture, recipe: request)
+            }
             if !plain && !original {
                 #expect(queue.requiredBytes(width: 480, height: 360, recipe: recipe()) > base)
                 #expect(library.attempts == 0)
@@ -1996,15 +3281,52 @@ struct FilmCameraTests {
         #expect(queue.failureCauses[shot.id] == .storage)
         #expect(!queue.canAccept)
         queue.suspend()
+        // Backdate the actual complete output. A new processor must submit
+        // the same file, not re-encode identical content under the same name.
+        let directory = folder.appending(path: shot.id.uuidString)
+        let output = try #require(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .first { $0.deletingPathExtension().lastPathComponent == shot.printName })
+        let timestamp = Date(timeIntervalSince1970: 1_600_000_000)
+        try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: output.path)
+        library.beforeAcknowledgement = {
+            let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+            #expect(attributes[.modificationDate] as? Date == timestamp)
+        }
         library.failure = nil
         let restored = CameraDelivery(root: folder, library: library)
+        await restored.loadAlbum()
         await restored.activate()
-        try await waitFor { restored.pending.isEmpty && !restored.busy }
+        // As soon as saving progress disappears, an open album must already
+        // show the photo. Don't wait for the processor's cache cleanup first.
+        try await waitFor { restored.pending.isEmpty }
+        #expect(restored.album == [CameraAlbumPhoto(shot)])
+        try await waitFor { !restored.busy }
         #expect(library.batches.count == 1)
         #expect(restored.position(.gold200).frame == 2)
-        await restored.loadAlbum()
-        #expect(restored.album == [CameraAlbumPhoto(shot)])
         #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(shot.id.uuidString).path))
+    }
+
+    @Test func permissionChangeDuringABurstDoesNotReopenAnAcknowledgedShot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = CameraPhotoArchive(root: root)
+        _ = try await archive.open()
+        let bytes = try jpeg()
+        let first = try await archive.enqueue(bytes, recipe: recipe(), date: Date())
+        let second = try await archive.enqueue(bytes, recipe: recipe(), date: first.date.addingTimeInterval(1))
+        let library = CameraAlbumProbe()
+        library.beforeAcknowledgement = { [weak library] in library?.allowed = false }
+        let queue = CameraDelivery(root: root, library: library)
+        await queue.loadAlbum()
+        await queue.activate()
+        try await waitFor { !queue.busy && queue.firstIssue?.issue == .permission }
+        #expect(queue.album == [CameraAlbumPhoto(first)])
+        #expect(queue.pending == [second] && library.attempts == 1)
+        library.beforeAcknowledgement = nil
+        library.allowed = true
+        await queue.activate()
+        try await waitFor { !queue.busy && queue.pending.isEmpty }
+        #expect(library.attempts == 2 && queue.album == [CameraAlbumPhoto(second), CameraAlbumPhoto(first)])
     }
 
     @Test func fullQueueCanReleaseFailedShotsWithoutLosingOtherOriginalsOrReusingNumbers() async throws {
@@ -2092,7 +3414,32 @@ struct FilmCameraTests {
         var jobs = try #require(legacy["pending"] as? [[String: Any]])
         jobs[0].removeValue(forKey: "estimatedAlbumBytes")
         var legacyRecipe = try #require(jobs[0]["recipe"] as? [String: Any])
-        #expect(shot.recipe.process == .densityGrain)
+        #expect(shot.recipe.process == .spectral)
+        #expect(shot.recipe.usesDataSheet)
+        legacyRecipe.removeValue(forKey: "registration")
+        let previous = try JSONDecoder().decode(PhotoRecipe.self, from: JSONSerialization.data(withJSONObject: legacyRecipe))
+        #expect(!previous.usesDataSheet)
+        let registered = try FilmStockResponse.response(for: shot.recipe)
+        let archived = try FilmStockResponse.response(for: previous)
+        #expect(registered !== archived)
+        legacyRecipe.removeValue(forKey: "lightField")
+        let global = try JSONDecoder().decode(PhotoRecipe.self, from: JSONSerialization.data(withJSONObject: legacyRecipe))
+        #expect(global.lightField == nil && global.spectralLight == .daylight)
+        legacyRecipe.removeValue(forKey: "spectralLight")
+        let originalV4 = try JSONDecoder().decode(PhotoRecipe.self, from: JSONSerialization.data(withJSONObject: legacyRecipe))
+        #expect(originalV4.process == .spectral && originalV4.spectralLight == nil)
+        let response = try FilmStockResponse.response(for: originalV4)
+        if case .spectral(let film) = response.development {
+            let patch = input()
+            let previous = try rgb(film.layerExposure(patch), x: 80, y: 90)
+            let replay = try rgb(film.exposeScene(patch, recipe: originalV4), x: 80, y: 90)
+            #expect(previous == replay)
+        } else {
+            Issue.record("Original V4 recipe lost its layer response")
+        }
+        legacyRecipe["process"] = 3
+        let v3 = try JSONDecoder().decode(PhotoRecipe.self, from: JSONSerialization.data(withJSONObject: legacyRecipe))
+        #expect(v3.process == .densityGrain && v3.whitePoint == nil)
         legacyRecipe["process"] = 2
         legacyRecipe.removeValue(forKey: "edgePosition")
         legacyRecipe.removeValue(forKey: "edgeWidth")
@@ -2147,6 +3494,13 @@ struct FilmCameraTests {
         _ = try await archive.open()
         let shot = try await archive.enqueue(try jpeg(), recipe: recipe(), date: Date())
         try await archive.submitting(shot.id, true)
+        let other = try await archive.enqueue(try jpeg(), recipe: recipe(), date: Date())
+        let source = archive.original(other)
+        _ = try await CameraPhotoProcessor().render(other, source: source)
+        try await archive.submitting(other.id, true)
+        // The app stopped after recording the Photos success, before ImageIO
+        // could create its local copy. Only the complete encoded print remains.
+        try files.moveItem(at: source.deletingLastPathComponent(), to: folder.appending(path: "delivered-" + other.id.uuidString))
         // Block only the ledger rewrite, after the receipt rename has succeeded.
         let recovery = folder.appendingPathComponent("rolls-recovery.json")
         try files.removeItem(at: recovery)
@@ -2156,8 +3510,10 @@ struct FilmCameraTests {
         let library = CameraAlbumProbe()
         let resumed = CameraDelivery(root: folder, library: library)
         await resumed.activate()
+        await resumed.loadAlbum()
         #expect(resumed.ready && resumed.pending.isEmpty && resumed.firstIssue == nil)
-        #expect(resumed.position(.gold200).frame == 2 && library.batches.isEmpty)
+        #expect(resumed.position(.gold200).frame == 3 && library.batches.isEmpty)
+        #expect(resumed.album == [CameraAlbumPhoto(other)])
     }
 
     @Test(arguments: [false, true])
@@ -2262,6 +3618,44 @@ struct FilmCameraTests {
         #expect(queue.position(.gold200).frame == 2)
     }
 
+    @Test(arguments: [false, true])
+    func removedReviewStaysRemovedDuringCleanup(relaunch: Bool) async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: folder) }
+        let recovery = folder.appending(path: "rolls-recovery.json")
+        let library = CameraAlbumProbe()
+        library.beforeAcknowledgement = {
+            try files.removeItem(at: recovery)
+            try files.createDirectory(at: recovery, withIntermediateDirectories: false)
+        }
+        let queue = CameraDelivery(root: folder, library: library, retryDelays: [])
+        await queue.activate()
+        try #require(queue.beginCapture())
+        let shot = try await queue.accept(try jpeg(), recipe: recipe(), date: .now)
+        try await waitFor { !queue.busy && queue.issue(for: shot) == .cleanup }
+        // Opening the album now sees the published JPEG even though the
+        // failed index write left its full-size print in the receipt.
+        await queue.loadAlbum()
+        let photo = try #require(queue.album.first)
+        try await queue.removeReview(photo)
+        try #require(!files.fileExists(atPath: photo.url(in: folder).path))
+        try files.removeItem(at: recovery)
+        let resumed: CameraDelivery
+        if relaunch {
+            queue.suspend()
+            resumed = CameraDelivery(root: folder, library: library, retryDelays: [])
+            await resumed.activate()
+            await resumed.loadAlbum()
+        } else {
+            resumed = queue
+            await resumed.resolve(shot.id)
+        }
+        #expect(resumed.ready && resumed.pending.isEmpty && resumed.album.isEmpty)
+        #expect(!files.fileExists(atPath: photo.url(in: folder).path))
+        #expect(library.attempts == 1 && resumed.position(.gold200).frame == 2)
+    }
+
     @Test func blockedReviewFolderRecoversAfterRestartWithoutResubmittingToPhotos() async throws {
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let files = FileManager.default
@@ -2356,10 +3750,20 @@ struct FilmCameraTests {
             await queue.resolve(unknown.id, action: .alreadySaved)
             #expect(queue.pending.map(\.id) == [first.id] && queue.firstIssue?.issue == .permission)
             #expect(queue.canReview && !queue.canAccept && library.attempts == 0)
+            queue.beginReview(first.id)
+            queue.beginReview(first.id)
         }
         library.allowed = true
         library.failOnce = true
         await queue.activate()
+        if permissionFirst {
+            // Transient failures are hidden until the retry timer fires.
+            // Keep the controls stable until both windows leave this row.
+            try await waitFor { queue.issue(for: first) == .failed && !queue.busy }
+            queue.endReview(first.id)
+            #expect(queue.issue(for: first) == .failed && library.attempts == 1)
+            queue.endReview(first.id)
+        }
         try await waitFor { !queue.busy && queue.pending.count == (permissionFirst ? 0 : 1) }
         #expect(library.attempts == 2 && library.batches.count == 1)
         #expect(queue.position(.gold200).frame == 3)
@@ -2371,6 +3775,65 @@ struct FilmCameraTests {
     }
 
     #if DEBUG && targetEnvironment(simulator)
+    @Test(arguments: [CameraSignal.proRAW, .bayerRAW])
+    func rawSceneGainKeepsStopSpacingAndSuperWhitesAfterReplay(signal: CameraSignal) async throws {
+        func strip(_ levels: [CGFloat]) -> CIImage {
+            var image = CIImage.empty()
+            for (i, y) in levels.enumerated() {
+                let color = CIColor(red: y, green: y, blue: y, alpha: 1, colorSpace: CameraColor.working)!
+                let rect = CGRect(x: i * 128, y: 0, width: 128, height: 512)
+                image = CIImage(color: color).cropped(to: rect).composited(over: image)
+            }
+            return image
+        }
+        // Two stops of exposure difference, compressed video contrast, and
+        // a blown-out video lamp. The last RAW patch is still well below clip.
+        let still = strip([0.0225, 0.045, 0.09, 0.54])
+        let preview = strip([0.110803, 0.18, 0.292411, 1])
+        let data = CameraFixture.dng(still, bayer: signal == .bayerRAW, portrait: false)
+        var request = recipe()
+        request.aspect = .square
+        request.signal = signal
+        var capture = CameraCapture(data: data, meter: CameraMeter(), finder: preview)
+        request.finderLight = await FilmPhotoRenderer.captureReference(capture, recipe: request).exposure
+        let replay = try JSONDecoder().decode(PhotoRecipe.self, from: JSONEncoder().encode(request))
+        let ev = try #require(replay.finderLight?.linearEV)
+        #expect(abs(ev - 2) < 0.12)
+        let file = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".dng")
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let image = try #require(CameraColor.source(file, signal: signal, linearEV: ev))
+        let values = [64, 192, 320, 448].map { rgb(image, x: CGFloat($0), y: 256)[1] }
+        #expect(abs(log2(values[2] / values[0]) - 2) < 0.07)
+        #expect(abs(values[1] - 0.18) < 0.012)
+        #expect(values[3] > 2)
+        capture.previewCorrection = -1
+        let dim = await FilmPhotoRenderer.captureReference(capture, recipe: request).exposure
+        #expect(abs(try #require(dim?.linearEV) - ev + 1) < 0.001)
+        capture.turn = .init(before: 0.18, after: 0.292411, observed: 0.7)
+        capture.previewCorrection = 0.3
+        let settled = await FilmPhotoRenderer.captureReference(capture, recipe: request).exposure
+        #expect(abs(try #require(settled?.linearEV) - ev) < 0.01)
+        // A missed or clipped finder still uses the DNG's native exposure,
+        // with the new zero-shadow-bias decode. Never reuse a previous EV.
+        capture.finder = nil
+        let native = await FilmPhotoRenderer.captureReference(capture, recipe: request)
+        #expect(native.exposure?.linearEV == 0 && native.observer == nil)
+        let filter = try #require(CIRAWFilter(imageData: data, identifierHint: nil))
+        let correct = CameraObserver.Context(model: "fixture", lens: "wide", system: "test",
+                                             decoder: filter.decoderVersion.rawValue, front: false, speed: true,
+                                             signal: signal, width: 512, height: 512)
+        let entry = CameraObserver.Entry(capture: correct, id: UUID(), stocks: [.gold200])
+        let incompatible = await FilmPhotoRenderer.captureReference(capture, recipe: request, observers: [entry])
+        #expect(incompatible.observer == nil)
+        capture.speedPriority = true
+        let qualified = await FilmPhotoRenderer.captureReference(capture, recipe: request, observers: [entry])
+        request.observer = qualified.observer
+        #expect(request.observerID == entry.id)
+        request.stock = .e100
+        #expect(request.observerID == nil)
+    }
+
     @Test(arguments: [CameraSignal.proRAW, .bayerRAW, .photo])
     func darkStillMatchesCineStillFinderAfterRelaunch(signal: CameraSignal) async throws {
         let folder = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2498,11 +3961,17 @@ struct FilmCameraTests {
         request.aspect = .standard
         request.signal = .proRAW
         request.savePlain = true
-        request.finderLight = try CameraExposureReference(image: input(), recipe: request, context: context)
-        let shot = try await archive.enqueue(
-            CameraFixture.dng(input(width: 8064, height: 6048)
-                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -2]), bayer: false, portrait: false),
-            recipe: request, date: Date())
+        let shot: CameraShot
+        do {
+            let sensor = input(width: 8064, height: 6048)
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -2])
+            let capture = CameraCapture(data: CameraFixture.dng(sensor, bayer: false, portrait: false),
+                                        meter: CameraMeter(), finder: input())
+            request.finderLight = await FilmPhotoRenderer.captureReference(capture, recipe: request).exposure
+            let ev = try #require(request.finderLight?.linearEV)
+            #expect(abs(ev - 2) < 0.12)
+            shot = try await archive.enqueue(capture.data, recipe: request, date: Date())
+        }
         let processor = CameraPhotoProcessor()
         let files = try await processor.render(shot, source: archive.original(shot))
         try #require(files.count == 2)
@@ -2515,12 +3984,15 @@ struct FilmCameraTests {
             let right = rgb(image, x: image.extent.midX + 2000, y: image.extent.midY)
             #expect(left[0] > left[2] && right[2] > right[0])
         }
-        try await processor.stageReview(shot, photo: files[0])
         try await archive.submitting(shot.id, true)
         let published = try #require(try await archive.finish(shot))
         let reader = CameraAlbumReader(root: folder)
         let review = try #require(await reader.image(published, longEdge: 2048))
         #expect(max(review.width, review.height) == 2048)
+        let proof = CIImage(cgImage: review)
+        let left = rgb(proof, x: proof.extent.width * 0.25, y: proof.extent.midY)
+        let right = rgb(proof, x: proof.extent.width * 0.75, y: proof.extent.midY)
+        #expect(left[0] > left[2] && right[2] > right[0])
         let small = try #require(await reader.image(published, longEdge: 400))
         #expect(max(small.width, small.height) == 400)
         #expect(review.colorSpace?.name == CGColorSpace.displayP3)
@@ -2630,7 +4102,7 @@ struct FilmCameraTests {
         // background above the chart. Compare the actual developed pixels.
         func patch() async throws -> [Float] {
             await previews.render(model.comparison, of: model)
-            let image = try #require(previews.images[preferences.stock])
+            let image = try #require(previews.images[preferences.look])
             return rgb(CIImage(cgImage: image), x: CGFloat(image.width) * 0.175, y: CGFloat(image.height) * 0.4)
         }
         let before = try await patch()
@@ -2745,7 +4217,7 @@ struct FilmCameraTests {
         #expect(queue.pending.first?.recipe.signal == .photo && model.setup?.signal == .bayerRAW)
         // A second window may change the shared preference during live capture.
         preferences.format = .proRAW
-        try await waitFor { model.canShoot && model.setup?.signal == .proRAW }
+        try await waitFor { model.canShoot && model.setup?.signal == .proRAW && !queue.busy }
     }
 
     @Test func configurationFailureAndInterruptionRestoreTheActiveCameraOnly() async throws {
@@ -2793,6 +4265,279 @@ struct FilmCameraTests {
         model.requestReturn { returned = true }
         source.simulateInterruption(false)
         #expect(returned && !model.canShoot && !model.live)
+    }
+
+    @Test func filmReciprocityUsesTheSameCurveForExposureAndCompensation() throws {
+        let triX = FilmReciprocity(stock: .triX400)
+        #expect(abs(log2(0.0001 / triX.effective(0.0001)) - 0.5) < 1e-9)
+        #expect(triX.effective(0.001) == 0.001)
+        #expect(abs(triX.corrected(1) - 2) < 1e-9)
+        #expect(abs(triX.effective(50) - 10) < 1e-9)
+        #expect(triX.effective(0.1) == 0.1)
+        let c200 = FilmReciprocity(stock: .c200)
+        #expect(abs(log2(4 / c200.effective(4)) - 1.0 / 3) < 1e-9)
+        let fuji = FilmReciprocity(stock: .fuji400)
+        #expect(fuji.effective(2) == 2)
+        #expect(abs(log2(16 / fuji.effective(16)) - 2.0 / 3) < 1e-9)
+        #expect(FilmReciprocity(stock: .provia100f).effective(30) == 30)
+        #expect(FilmReciprocity(stock: .e100).effective(10) == 10)
+        for stock in FilmStock.allCases {
+            let curve = FilmReciprocity(stock: stock)
+            for time in [0.00001, 0.0001, 0.0005, 0.01, 0.5, 1, 2, 5, 12, 30.0] {
+                #expect(abs(curve.corrected(curve.effective(time)) - time) < 1e-7)
+            }
+        }
+
+        // Two stops of simulated iris loss cancel a fourfold extension of
+        // sensor time. TRI-X still loses one stop at two seconds.
+        var request = recipe(.triX400)
+        request.pro = .init(filter: .clear, autoCorrectScan: false)
+        let renderer = FilmPhotoRenderer()
+        let gray = try renderer.middleGrayOffset(recipe: request)
+        let light = CameraColor.filmInput(input(), recipe: request)
+        let before = rgb(CameraColor.adaptedLight(light, recipe: request), x: 40, y: 40)
+        request.filmExposure = FilmExposure(seconds: 2, sensorSeconds: 0.5, aperture: 4, native: 2, stock: .triX400)
+        let replay = try JSONDecoder().decode(PhotoRecipe.self, from: JSONEncoder().encode(request))
+        let after = rgb(CameraColor.adaptedLight(light, recipe: replay), x: 40, y: 40)
+        #expect(abs(before[0] / after[0] - 2) < 0.001)
+        #expect(abs(try renderer.middleGrayOffset(recipe: replay) - gray - 1) < 0.001)
+    }
+
+    @Test func clippedRegionalMeterDoesNotChaseAnUnreachableGray() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.priority.clip." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let delivery = CameraDelivery(root: folder, library: CameraAlbumProbe())
+        await delivery.activate()
+        let prefs = CameraPreferences(defaults: defaults)
+        prefs.stock = .provia100f
+        prefs.metering = .average
+        let white = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 160, height: 240))
+        let camera = FilmCameraModel(preferences: prefs, delivery: delivery,
+                                     hardware: CameraFixture(scene: white, supportsExposurePoint: false))
+        camera.start()
+        defer { camera.stop() }
+        try await waitFor { camera.canShoot }
+        let native = try #require(camera.setup?.lensAperture)
+        camera.setManual(true)
+        // The fixture has a white 8-bit patch even when its separate finder
+        // correction is negative. Neither priority may keep increasing exposure.
+        camera.setMeter { $0.iso = 100; $0.seconds = 0.004; $0.nd = .nd16; $0.program = .aperture }
+        try await waitFor { camera.canShoot }
+        #expect(camera.controls.manual?.seconds == 0.004 && (camera.exposureLimit ?? 0) < -2)
+        camera.setMeter { $0.program = .shutter; $0.aperture = native * 2; $0.seconds = 0.032 }
+        try await waitFor { camera.canShoot }
+        #expect(camera.controls.manual?.aperture == native * 2 && (camera.exposureLimit ?? 0) < -1)
+        // A positive error still admits a useful correction away from white.
+        camera.setMeter { $0.program = .aperture; $0.nd = .clear; $0.aperture = native; $0.seconds = 0.008 }
+        try await waitFor { camera.canShoot }
+        #expect((camera.applied?.seconds ?? 1) < 0.004 && camera.exposureLimit == nil)
+        // Without a native point, a Smart tap must still use the white
+        // patch instead of the fixture's scene-wide system reading.
+        camera.selectMetering(.smart)
+        try await waitFor { camera.canShoot && (camera.applied?.seconds ?? 0) > 0.004 }
+        camera.setMeter { $0.focus = 0.5 }
+        camera.focus(CGPoint(x: 0.25, y: 0.7), lock: false)
+        try await waitFor { camera.canShoot && (camera.applied?.seconds ?? 1) < 0.004 }
+        #expect(camera.controls.manual?.focus == 0.5)
+    }
+
+    @Test func hardwareZoomNeverFreezesAnOldLightingField() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.field.zoom." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let delivery = CameraDelivery(root: folder, library: CameraAlbumProbe())
+        await delivery.activate()
+        let prefs = CameraPreferences(defaults: defaults)
+        prefs.format = .photo
+        prefs.aspect = .square
+        let dark = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let red = CIColor(red: 1, green: 0, blue: 0, alpha: 1, colorSpace: CameraColor.display)!
+        let lamp = CIImage(color: red).cropped(to: CGRect(x: 100, y: 180, width: 20, height: 30))
+        let hardware = CameraFixture(scene: lamp.composited(over: dark))
+        let camera = FilmCameraModel(preferences: prefs, delivery: delivery, hardware: hardware)
+        camera.start()
+        defer { camera.stop() }
+        try await waitFor { camera.canShoot && camera.feed.frame?.lightField?.pixels.isEmpty == false }
+        try #require(camera.setup?.cropsInRenderer == false)
+        delivery.suspend()
+        // Take the shot in the same main-actor turn as the zoom command.
+        camera.setZoom(2)
+        #expect(camera.canShoot && camera.comparisonSample() == nil)
+        camera.takePhoto()
+        try await waitFor { !camera.shooting && delivery.pending.count == 1 }
+        #expect(delivery.pending[0].recipe.lightField == .uniform)
+        try await waitFor { camera.feed.frame?.hardwareZoom == 2 && camera.canShoot }
+        let field = try #require(camera.feed.frame?.lightField)
+        #expect(!field.pixels.isEmpty)
+        camera.takePhoto()
+        try await waitFor { !camera.shooting && !delivery.busy && delivery.pending.count == 2 }
+        #expect(delivery.pending[1].recipe.lightField == field)
+    }
+
+    @Test func priorityModesHoldTheChosenAxisAndReportLimits() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.priority." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let delivery = CameraDelivery(root: folder, library: CameraAlbumProbe())
+        await delivery.activate()
+        let prefs = CameraPreferences(defaults: defaults)
+        prefs.showHistogram = false
+        let camera = FilmCameraModel(preferences: prefs, delivery: delivery, hardware: CameraFixture())
+        camera.start()
+        defer { camera.stop() }
+        try await waitFor { camera.canShoot && camera.feed.image != nil }
+        camera.setManual(true)
+        camera.setMeter { $0.iso = 100; $0.seconds = 1 / 4000 }
+        try await waitFor { camera.sample?.confirmedManual == camera.controls.manual }
+        camera.setMeter { $0.program = .aperture }
+        #expect(!camera.canShoot)
+        camera.takePhoto()
+        #expect(!camera.shooting && !delivery.reserving)
+        try await waitFor { camera.canShoot }
+        #expect(camera.sample?.confirmedManual == camera.controls.manual)
+        #expect((camera.applied?.seconds ?? 0) > 1.0 / 500)
+        let target = CGPoint(x: 0.2, y: 0.7)
+        camera.focus(target, lock: false)
+        let av = camera.controls.metering
+        #expect(av != .smart(CameraMeteringTarget.center) && !camera.canShoot)
+        try await waitFor { camera.canShoot && camera.sample?.metering == av }
+        camera.setMeter { $0.program = .manual }
+        camera.focus(target, lock: false)
+        #expect(camera.controls.metering == .smart(CameraMeteringTarget.center))
+        camera.setMeter { $0.iso = 100; $0.seconds = 1 / 125 }
+        camera.setMeter { $0.program = .aperture }
+        let native = try #require(camera.setup?.lensAperture)
+        #expect(camera.controls.manual?.aperture == native)
+        camera.setMeter { $0.iso = 200 }
+        #expect(abs((camera.controls.manual?.seconds ?? 0) - 1.0 / 250) < 1e-9)
+        camera.setMeter { $0.nd = .nd2 }
+        #expect(abs((camera.controls.manual?.seconds ?? 0) - 1.0 / 125) < 1e-9)
+        camera.setMeter { $0.nd = .clear }
+        camera.setBias(1)
+        #expect(abs((camera.controls.manual?.seconds ?? 0) - 1.0 / 125) < 1e-9)
+        camera.setBias(0)
+        camera.setMeter { $0.aperture = native * 2 }
+        #expect(abs((camera.controls.manual?.seconds ?? 0) - 0.016) < 1e-9)
+        camera.setMeter { $0.program = .shutter }
+        camera.setMeter { $0.seconds = 0.064 }
+        #expect(abs((camera.controls.manual?.aperture ?? 0) - native * 4) < 1e-9)
+        #expect(camera.controls.manual?.iso == 200)
+        camera.focus(CGPoint(x: 0.8, y: 0.3), lock: false)
+        let tv = camera.controls.metering
+        #expect(tv != av && tv != .smart(CameraMeteringTarget.center))
+        try await waitFor { camera.canShoot && camera.sample?.metering == tv }
+        camera.selectMetering(.spot)
+        camera.focus(CGPoint(x: 0.2, y: 0.7), lock: false)
+        try await waitFor { (camera.controls.manual?.aperture ?? 22) < native * 3.5 }
+        let dim = try #require(camera.controls.manual?.aperture)
+        camera.focus(CGPoint(x: 0.305, y: 0.367), lock: false)
+        try await waitFor { (camera.controls.manual?.aperture ?? dim) > dim * 1.5 }
+        #expect(camera.controls.manual?.seconds == 0.064 && camera.applied?.iso == 200)
+        camera.setMeter { $0.seconds = 30 }
+        try await waitFor { camera.exposureLimit != nil && camera.controls.manual?.aperture == 22 }
+        #expect(camera.controls.manual?.seconds == 30)
+        #expect(abs((camera.applied?.seconds ?? 0) - 0.201) < 0.001)
+        #expect(camera.comparisonSample()?.recipe.filmExposure?.seconds == 30)
+        camera.setMeter { $0.program = .aperture }
+        camera.selectMetering(.smart)
+        camera.setMeter { $0.aperture = native }
+        try await waitFor { (camera.applied?.seconds ?? 1) < 0.01 && camera.exposureLimit == nil }
+        #expect(camera.applied?.iso == 200)
+        // With TRI-X the same 1 s indicated exposure needs 2 s at the
+        // original aperture. Tv holds that 2 s and opens one stop instead.
+        camera.selectStock(.triX400)
+        camera.setMeter { $0.program = .manual }
+        camera.setMeter { $0.seconds = 0.0625 }
+        camera.setMeter { $0.program = .aperture }
+        camera.setMeter { $0.aperture = native * 4 }
+        #expect(abs((camera.controls.manual?.seconds ?? 0) - 2) < 1e-8)
+        camera.setMeter { $0.program = .shutter }
+        camera.setMeter { $0.seconds = 0.0625 }
+        prefs.compensateReciprocity = false
+        camera.setMeter { $0.seconds = 2 }
+        let uncompensated = try #require(camera.controls.manual?.aperture)
+        camera.setMeter { $0.seconds = 0.0625 }
+        prefs.compensateReciprocity = true
+        camera.setMeter { $0.seconds = 2 }
+        let compensated = try #require(camera.controls.manual?.aperture)
+        #expect(abs(uncompensated / compensated - sqrt(2.0)) < 1e-8)
+        camera.setMeter { $0.program = .manual }
+        #expect(camera.comparisonSample()?.recipe.filmExposure == nil)
+        let fixed = camera.controls.manual
+        camera.setBias(-2)
+        #expect(camera.controls.manual == fixed && camera.controls.bias == 0)
+
+        // At full aperture the fixture caps the sensor at 0.5 s despite
+        // advertising 1 s. Keep the 0.8 s Tv setting through capture.
+        camera.setMeter { $0.program = .shutter; $0.iso = 100; $0.seconds = 0.8; $0.nd = .nd64 }
+        camera.setBias(3)
+        #expect(!camera.canShoot)
+        try await waitFor { camera.canShoot }
+        #expect(camera.controls.manual?.aperture == native && camera.applied?.seconds == 0.5)
+        let finder = try #require(camera.comparisonSample()?.recipe.filmExposure)
+        #expect(finder.seconds == 0.8 && abs(finder.opticalLoss + 0.678072) < 0.00001)
+        #expect(abs(finder.reciprocityLoss - 0.694135) < 0.00001)
+        delivery.suspend()
+        camera.takePhoto()
+        try await waitFor { !camera.shooting && !delivery.busy && delivery.pending.count == 1 }
+        #expect(delivery.pending.first?.recipe.filmExposure == finder)
+    }
+
+    @Test func simulatedIrisProtectsTheRawSourceBeforeDevelopment() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.iris." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let album = CameraAlbumProbe()
+        let delivery = CameraDelivery(root: folder, library: album)
+        await delivery.activate()
+        let prefs = CameraPreferences(defaults: defaults)
+        prefs.plain = true
+        let model = FilmCameraModel(preferences: prefs, delivery: delivery, hardware: CameraFixture())
+        model.start()
+        defer { model.stop() }
+        try await waitFor { model.canShoot && model.hasSample }
+        model.setManual(true)
+        model.setMeter { $0.iso = 100; $0.program = .shutter }
+        model.setMeter { $0.seconds = 2.5 }
+        try await waitFor {
+            model.canShoot && model.controls.manual?.aperture == 22 && model.sample?.confirmedManual == model.controls.manual
+        }
+        // At f/1.8 the same incident light needs about 1/60 s. Recording
+        // at the hardware maximum first would erase the patch contrast.
+        #expect(abs((model.applied?.seconds ?? 0) - 1.0 / 60) < 0.0002)
+        let sample = try #require(model.comparisonSample())
+        let finder = try FilmPhotoRenderer().finderImage(sample.image, recipe: sample.recipe, quality: .normal)
+        model.takePhoto()
+        try await waitFor { !album.batches.isEmpty && delivery.pending.isEmpty }
+        let files = try #require(album.batches.first)
+        let plain = try #require(files.last)
+        let saved = try #require(CIImage(data: plain))
+        func patch(_ image: CIImage, height: CGFloat) -> Float {
+            let area = CGRect(x: image.extent.width * 0.8 - 10, y: image.extent.height * height - 10, width: 20, height: 20)
+            let mean = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: area)])
+            return rgb(mean, x: 0, y: 0)[1]
+        }
+        #expect(patch(saved, height: 0.75) - patch(saved, height: 0.2) > 0.1)
+        for height in [CGFloat(0.2), 0.75] {
+            #expect(abs(patch(finder, height: height) - patch(saved, height: height)) < 0.04)
+        }
     }
 
     @Test func locksAndManualValuesReportTheCameraNotTheRequest() async throws {
@@ -3069,6 +4814,36 @@ struct FilmCameraTests {
         #expect(second.request == nil)
     }
 
+    @Test func choosingFilmWhileLUTIsUnavailableSurvivesRelaunch() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let suite = "camera.lut.recovery." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let files = FileManager.default
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? files.removeItem(at: root)
+        }
+        let library = CameraLUTLibrary(defaults: defaults, root: root)
+        let lut = try CameraLUT.parse(identityCube, name: "Blue")
+        try library.save(lut, name: lut.name, conversion: .appleLogToRec709)
+        let file = library.source(for: lut)
+        let unavailable = root.appending(path: "unavailable")
+        let delivery = CameraDelivery(root: root.appending(path: "jobs"), library: CameraAlbumProbe())
+        // Selecting the fallback itself must be just as explicit as changing stocks.
+        for stock in [FilmStock.gold200, .cine50d] {
+            try library.select(lut)
+            try files.moveItem(at: file, to: unavailable)
+            let prefs = CameraPreferences(defaults: defaults, lutRoot: root)
+            try #require(prefs.simulatedStock == .gold200)
+            let camera = FilmCameraModel(preferences: prefs, delivery: delivery, hardware: CameraFixture())
+            try camera.selectLook(.stock(stock))
+            try files.moveItem(at: unavailable, to: file)
+            let reopened = CameraPreferences(defaults: defaults, lutRoot: root)
+            #expect(reopened.simulatedStock == stock)
+            #expect(reopened.luts.available.map(\.id) == [lut.id])
+        }
+    }
+
     @Test func externalFilmChoiceWaitsOnlyForTheShutterAndHonorsTheLatestRequest() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let suite = "camera.launch." + UUID().uuidString
@@ -3112,7 +4887,7 @@ struct FilmCameraTests {
         #expect(delivery.pending.first?.recipe.stock == .provia100f)
         #expect(preferences.stock == .triX400 && router.request == nil)
         #expect(CameraPreferences(defaults: defaults).stock == .triX400)
-        try await waitFor { model.canShoot }
+        try await waitFor { model.canShoot && !delivery.busy }
     }
 
     @Test func returningDuringAcquisitionKeepsOriginalRecipeAndHandsOffOnce() async throws {
@@ -3143,6 +4918,7 @@ struct FilmCameraTests {
         model.setMeter { $0.filter = .amber85; $0.nd = .nd4 }
         model.setZoom(2)
         #expect(model.comparisonSample()?.recipe.whiteBalanceKelvin == 5200)
+        let finderLight = try #require(model.feed.frame?.spectralLight)
         model.takePhoto()
         var returns = 0
         model.requestReturn { returns += 1 }
@@ -3156,12 +4932,14 @@ struct FilmCameraTests {
         preferences.autoCorrectScan = false
         preferences.tint = -45
         queue.suspend()
-        try await waitFor { returns == 1 && queue.pending.count == 1 }
+        try await waitFor { returns == 1 && !queue.busy && queue.pending.count == 1 }
         let captured = try #require(queue.pending.first)
         #expect(captured.recipe.stock == .provia100f)
         #expect(captured.recipe.aspect == .square && captured.recipe.saveOriginal)
         #expect(captured.recipe.signal == .proRAW && captured.recipe.cropZoom == 2)
         #expect(captured.recipe.whiteBalanceKelvin == 4100)
+        #expect(captured.recipe.spectralLight == finderLight)
+        #expect(captured.recipe.lightField != nil)
         #expect(captured.recipe.tint == 32)
         #expect(captured.recipe.finderLight != nil)
         #expect(captured.recipe.pro == .init(filter: .amber85, autoCorrectScan: true, nd: .nd4))

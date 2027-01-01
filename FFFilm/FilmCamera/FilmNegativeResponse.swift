@@ -2,7 +2,7 @@
 import CoreImage
 import simd
 
-/// The image between development and printing contains three normalized
+/// The V2/V3 GOLD archive between development and printing contains three normalized
 /// dye coefficients. Keep it in the render graph, never colour-manage it
 /// as a photograph or expand a full-resolution frame to 61 spectral planes.
 nonisolated struct FilmNegativeResponse: Sendable {
@@ -146,7 +146,7 @@ nonisolated struct FilmNegativeResponse: Sendable {
         let log = curve(logExposure, on: root, contextSpace: contextSpace)
         let inhibitor = curve(donor, on: log, contextSpace: contextSpace)
             .applyingFilter("CIColorMatrix", parameters: inhibition)
-        let diffused = diffuse(inhibitor, shortSide: shortSide, quality: quality)
+        let diffused = Self.diffuse(inhibitor, shortSide: shortSide, quality: quality)
         // Subtract decreases the receiving layer's log exposure. The local
         // chemical coupling remains active even in the lowest finder tier.
         let corrected = diffused.applyingFilter("CISubtractBlendMode", parameters: [kCIInputBackgroundImageKey: log])
@@ -154,7 +154,8 @@ nonisolated struct FilmNegativeResponse: Sendable {
         return curve(receiver, on: corrected, contextSpace: contextSpace).cropped(to: layers.extent)
     }
 
-    private func diffuse(_ inhibitor: CIImage, shortSide: CGFloat, quality: FinderQuality) -> CIImage {
+    static func diffuse(_ inhibitor: CIImage, shortSide: CGFloat, quality: FinderQuality,
+                        retainReducedTail: Bool = false) -> CIImage {
         guard quality != .minimum else { return inhibitor }
         let pixelsPerMicron = shortSide / 24_000
         let sigma = Self.coreMicrons * pixelsPerMicron
@@ -163,10 +164,11 @@ nonisolated struct FilmNegativeResponse: Sendable {
         // than 0.04%. Avoid a blur that cannot be resolved in the thumbnail.
         let core = sigma < 0.25 ? inhibitor : extended.applyingGaussianBlur(sigma: sigma).cropped(to: inhibitor.extent)
         let tailSigma = Self.tailMicrons * pixelsPerMicron
-        guard quality != .reduced, tailSigma >= 0.25 else { return core }
+        guard quality != .reduced || retainReducedTail, tailSigma >= 0.25 else { return core }
         // Keep the tail on the native grid when reducing it would put
         // the entire kernel inside a single low-resolution pixel.
-        let scale = tailSigma < 4 ? 1 : Self.tailScale
+        let preferred = quality == .reduced ? Self.tailScale / 2 : Self.tailScale
+        let scale: CGFloat = tailSigma * preferred < 1 ? 1 : preferred
         let tail = extended.transformed(by: .init(scaleX: scale, y: scale))
             .applyingGaussianBlur(sigma: tailSigma * scale)
             .transformed(by: .init(scaleX: 1 / scale, y: 1 / scale)).cropped(to: inhibitor.extent)

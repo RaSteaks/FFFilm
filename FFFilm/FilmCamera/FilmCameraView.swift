@@ -93,6 +93,12 @@ struct FilmCameraView: View {
         .onChange(of: model.shooting || model.delivery.reserving) { _, occupied in
             if !occupied { launch.applyRequest(to: model) }
         }
+        .onChange(of: model.controls.manual?.program) { _, program in
+            // Open the adjustable axis, never a ruler owned by the meter.
+            if program == .aperture { dial = .aperture }
+            if program == .shutter { dial = .shutter }
+            if program == .manual, dial == .aperture { dial = .iso }
+        }
         .onChange(of: phase, initial: true) { old, state in
             if state == .background { model.stop(); return }
             // Overlap an authorized start with foreground activation, but
@@ -106,6 +112,7 @@ struct FilmCameraView: View {
             if ready { _ = FFFilmShortcuts.launchRefresh }
         }
         .onChange(of: panel != nil) { _, covered in model.finderCovered = covered }
+        .onChange(of: model.preferences.luts.selected?.id) { model.refreshLUT() }
         .sensoryFeedback(.impact(weight: .medium), trigger: model.shooting) { _, pressed in pressed }
         .sensoryFeedback(.success, trigger: model.lock) { _, lock in !lock.held.isEmpty }
         .sheet(item: $panel) { sheet in
@@ -183,10 +190,10 @@ struct FilmCameraView: View {
     /// What is loaded and what has been changed, readable with the tray closed.
     private var filmStatus: some View {
         VStack(spacing: 2) {
-            Text(verbatim: model.preferences.stock.name)
+            Text(verbatim: model.preferences.look.name)
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.65)
-                .accessibilityLabel(Text(verbatim: model.preferences.stock.brand + " " + model.preferences.stock.name))
+                .accessibilityLabel(Text(verbatim: model.preferences.look.spoken))
                 .accessibilityIdentifier("camera-film-name")
             HStack(spacing: 5) {
                 Text(verbatim: model.position.label)
@@ -198,7 +205,7 @@ struct FilmCameraView: View {
                         .accessibilityLabel(Text(verbatim: AppText.key(model.preferences.metering.nameKey)))
                         .accessibilityIdentifier("camera-metering-mode")
                 }
-                if model.controls.manual == nil, model.controls.bias != 0 {
+                if model.acceptsBias, model.controls.bias != 0 {
                     Text(verbatim: String(format: "%+.1f EV", model.controls.bias))
                         .lineLimit(1).foregroundStyle(Palette.text)
                         .accessibilityIdentifier("camera-bias")
@@ -223,18 +230,18 @@ struct FilmCameraView: View {
     private var turnedStatus: some View {
         VStack(spacing: 1) {
             // A long name takes two lines rather than reaching the island.
-            Text(verbatim: model.preferences.stock.name)
+            Text(verbatim: model.preferences.look.name)
                 .font(.caption.weight(.semibold))
                 .multilineTextAlignment(.center).lineLimit(2)
                 .frame(maxWidth: 56)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(Text(verbatim: model.preferences.stock.brand + " " + model.preferences.stock.name))
+                .accessibilityLabel(Text(verbatim: model.preferences.look.spoken))
                 .accessibilityIdentifier("camera-film-name")
             HStack(spacing: 4) {
                 Text(verbatim: String(format: "%02d/%d", model.position.frame, RollPosition.length))
                     .accessibilityLabel(Text(verbatim: model.position.spoken))
                     .accessibilityIdentifier("camera-counter")
-                if model.controls.manual == nil, model.controls.bias != 0 {
+                if model.acceptsBias, model.controls.bias != 0 {
                     Text(verbatim: String(format: "%+.1f", model.controls.bias)).foregroundStyle(Palette.text)
                         .accessibilityIdentifier("camera-bias")
                 }
@@ -349,7 +356,8 @@ struct FilmCameraView: View {
         // would grow and shrink again in that time.
         let style = preferences.framePreview && model.error == nil && (model.live || border != nil)
             ? FilmBorder.Preview(stock: preferences.stock, frame: model.position.frame, aspect: aspect,
-                                 portrait: model.portrait, position: preferences.edgePosition) : nil
+                                 portrait: model.portrait, position: preferences.edgePosition,
+                                 lut: FilmBorder.LUTMark(preferences.luts.selected, position: model.position)) : nil
         // Keep the previous rails during an edge switch. A new aspect or
         // orientation has a different opening and needs its own artwork.
         let sameCrop = border?.style.aspect == aspect && border?.style.portrait == model.portrait
@@ -394,14 +402,16 @@ struct FilmCameraView: View {
                 ZStack(alignment: .top) {
                     finder(gate: gate, edges: sameCrop ? border?.image : nil)
                     if turned {
-                        // Read the right way up, as beside a landscape picture.
+                        // These read the right way up, like the photo.
                         let local = CameraGate(in: upright, aspect: aspect, portrait: model.portrait, edges: position,
                                                sharedAspect: model.sharedAspect)
                         if showsHistogram {
                             CameraHistogramView(feed: model.feed, highlight: preferences.highlightEV,
                                                 shadow: preferences.shadowEV,
-                                                placement: CameraHistogramPlacement(gate: local, top: 0, in: upright,
-                                                                                    shutterBelow: false, dialsHeight: 0))
+                                                placement: across
+                                                    ? CameraHistogramPlacement(sideways: local, outside: place.top, in: upright)
+                                                    : CameraHistogramPlacement(gate: local, top: 0, in: upright,
+                                                                               shutterBelow: false, dialsHeight: 0))
                         }
                         VStack(spacing: 6) {
                             if tray == .film { filmLabel }
@@ -517,7 +527,11 @@ struct FilmCameraView: View {
             // A transparent label still occupies the accessibility hit
             // region over the Pro controls at larger text sizes.
             if tray == .film && turn == 0 {
-                filmLabel.alignmentGuide(.top) { $0[.bottom] + 8 }
+                // The optional filter row lifts the whole deck. Move the
+                // label by its measured height so it always clears the shutter.
+                filmLabel.visualEffect { content, geometry in
+                    content.offset(y: -geometry.size.height - 8)
+                }
             }
         }
         .offset(y: -lift)
@@ -526,8 +540,9 @@ struct FilmCameraView: View {
     }
 
     private var filmLabel: some View {
-        Text(verbatim: model.preferences.stock.name)
+        Text(verbatim: model.preferences.look.name)
             .font(.footnote.weight(.semibold))
+            .lineLimit(1).truncationMode(.middle)
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             .foregroundStyle(Palette.background)
             .padding(.horizontal, 9).padding(.vertical, 5)
@@ -591,6 +606,8 @@ struct FilmCameraView: View {
     /// the manual exposure, so Auto has its own button beside the dials.
     private var modeButton: some View {
         let manual = model.controls.manual != nil
+        let program = model.controls.manual?.program ?? .manual
+        let mode = program == .manual ? AppText.key(manual ? "camera.pro" : "camera.auto") : program.rawValue
         // An open tray hides the dials, whether or not they are folded.
         let showing = dialsOpen && tray == nil
         return Button {
@@ -603,7 +620,7 @@ struct FilmCameraView: View {
             }
         } label: {
             VStack(spacing: 3) {
-                Text(verbatim: AppText.key(manual ? "camera.pro" : "camera.auto"))
+                Text(verbatim: mode)
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.5)
                 if manual {
@@ -618,7 +635,7 @@ struct FilmCameraView: View {
         .buttonStyle(CameraDiscStyle(filled: manual))
         .disabled(!model.live || model.shooting)
         .accessibilityLabel(LocalizedStringKey(!manual ? "camera.enablePro" : showing ? "camera.hideDials" : "camera.showDials"))
-        .accessibilityValue(Text(verbatim: AppText.key(manual ? "camera.pro" : "camera.auto")))
+        .accessibilityValue(Text(verbatim: mode))
         .accessibilityActions {
             if manual { Button("camera.enableAuto", action: returnToAuto) }
         }
@@ -816,7 +833,8 @@ private struct CameraFinder: View {
     }
 
     private var status: String {
-        var parts = [model.preferences.stock.name, model.position.spoken, model.finderAspect.rawValue]
+        var parts = [model.preferences.look.name, model.position.spoken, model.finderAspect.rawValue]
+        if let program = model.controls.manual?.program { parts.append(AppText.key("camera.program." + program.rawValue)) }
         parts.append(AppText.key(model.preferences.metering.nameKey))
         switch model.lock {
         case .off: break
@@ -837,7 +855,7 @@ private struct CameraFinder: View {
             }
             .gesture(HoldGesture { location in model.focus(normalized(location), lock: true) })
             .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { drag in
-                guard model.controls.manual == nil, initialZoom == nil else { return }
+                guard model.acceptsBias, initialZoom == nil else { return }
                 let initial = initialEV ?? model.controls.bias
                 initialEV = initial
                 model.setBias(initial - 4 * Float(drag.translation.height / target.height))
@@ -954,7 +972,7 @@ private struct CameraSurface: UIViewRepresentable {
                 return
             }
             view.isHidden = false
-            if let feed, !feed.presented { view.firstPresentation = feed.firstPresentation }
+            view.firstPresentation = feed?.presentation(for: session)
             view.histogramUpdated = { [weak feed] histogram in
                 guard let feed, feed.sessionID == session, feed.histogram != histogram else { return }
                 feed.histogram = histogram

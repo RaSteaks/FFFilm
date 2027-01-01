@@ -5,10 +5,26 @@ import simd
 /// A sparse, scene-relative bridge between the ISP's SDR finder and a
 /// separately exposed still. Never meter the film print or its black rails.
 nonisolated struct CameraExposureReference: Codable, Equatable, Sendable {
-    private static let side = 16
+    static let side = 16
     private let levels: [Float]
+    // New RAW shots only store a common scale relative to a zero-bias
+    // decode. Older jobs and processed photos carry their original grid.
+    private(set) var linearEV: Float?
+
+    init(linearEV: Float) {
+        self.linearEV = linearEV
+        levels = []
+    }
 
     init(image: CIImage, recipe: PhotoRecipe, context: CIContext) throws {
+        let y = SIMD3<Float>(CameraColor.rec2020ToXYZ.transpose[1])
+        levels = try Self.samples(image, recipe: recipe, context: context).map {
+            let value = simd_dot($0, y)
+            return value.isFinite ? value : 0
+        }
+    }
+
+    private static func samples(_ image: CIImage, recipe: PhotoRecipe, context: CIContext) throws -> [SIMD3<Float>] {
         let extent = image.extent
         let crop = recipe.aspect.crop(in: extent.size, portrait: recipe.portrait,
                                       sharedAspect: recipe.sharedAspect, zoom: recipe.cropZoom)
@@ -28,16 +44,23 @@ nonisolated struct CameraExposureReference: Codable, Equatable, Sendable {
                                             bounds: CGRect(x: 0, y: 0, width: size, height: size),
                                             format: .RGBAf, colorSpace: CameraColor.working)
         }
-        let y = SIMD4(SIMD3<Float>(CameraColor.rec2020ToXYZ.transpose[1]), 0)
-        levels = pixels.map {
-            let value = simd_dot($0, y)
-            return value.isFinite ? value : 0
-        }
+        return pixels.map { SIMD3($0.x, $0.y, $0.z) }
     }
 
-    /// Estimate one common exposure and, only when the scene spans enough
-    /// stops, the difference in midtone contrast. Each cell votes once.
-    /// The same gain goes to all colour channels, before glass and emulsion.
+    static func measure(finder: CIImage, raw: CIImage, recipe: PhotoRecipe, context: CIContext,
+                        capture: CameraCapture) throws
+        -> (exposure: Self, response: CameraPreviewResponse?)? {
+        let video = try samples(finder, recipe: recipe, context: context)
+        let still = try samples(raw, recipe: recipe, context: context)
+        guard let match = CameraPreviewResponse.fit(video: video, raw: still, previous: capture.response,
+                                                    workingToVideo: capture.workingToVideo) else { return nil }
+        let remaining = capture.turn?.remaining(capture.previewCorrection, with: match.response ?? capture.response)
+            ?? capture.previewCorrection
+        return (Self(linearEV: match.ev + remaining), match.response)
+    }
+
+    /// Replay the original SDR-to-SDR match for PHOTO and older RAW jobs.
+    /// New RAW captures never receive a contrast curve from the finder.
     func matching(_ still: Self, to image: CIImage) throws -> CIImage {
         guard levels.count == Self.side * Self.side, still.levels.count == levels.count else { return image }
         var pairs: [(ev: Float, delta: Float)] = []

@@ -66,7 +66,7 @@ private struct LoadedSmallLayout: View {
                     .font(.system(size: 14, weight: .medium, design: .monospaced))
                     .foregroundStyle(WidgetInk.deep)
             }
-            Text(verbatim: snapshot.stock.name)
+            Text(verbatim: snapshot.displayName)
                 .font(.system(size: nameSize, weight: .semibold).monospacedDigit())
                 .foregroundStyle(WidgetInk.ink)
                 .lineLimit(1)

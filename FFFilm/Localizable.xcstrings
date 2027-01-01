@@ -918,13 +918,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "New photos go to this project right away. Every film starts again at roll 001, frame 01."
+            "value" : "New photos go to this project right away. Each film and LUT starts at roll 001, frame 01."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "创建后，新照片立即存入此项目，每种胶卷从第 001 卷第 01 张重新开始。"
+            "value" : "创建后，新照片立即存入此项目。每款胶卷和每张 LUT 都从第 001 卷第 01 张开始。"
           }
         }
       }
@@ -1088,13 +1088,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "New photos are saved to this project, and every film keeps its own count here."
+            "value" : "New photos are saved to this project. Each film and LUT has its own counter."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "新拍摄的照片存入此项目，每种胶卷在此单独计数。"
+            "value" : "新拍摄的照片存入此项目，每款胶卷和每张 LUT 在此单独计数。"
           }
         }
       }
@@ -1479,13 +1479,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In Pro, use a simulated grey card to correct colour casts in colour prints. Light loss from both filters is preserved. Auto and originals are unaffected."
+            "value" : "In Pro, a simulated grey card corrects colour casts in colour prints while preserving filter light loss. Scan correction and reciprocity apply only to built-in films."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "专业模式下，用模拟灰卡校正彩色成片的偏色，保留色温镜和 ND 镜的减光效果。自动模式和原片不受影响。"
+            "value" : "专业模式下，用模拟灰卡校正彩色成片的偏色，保留色温镜和 ND 镜的减光效果。冲扫校色和倒易律补偿只用于内置胶卷。"
           }
         }
       }
@@ -2240,13 +2240,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Film processing failed. Retry or keep the original."
+            "value" : "Photo processing failed. Retry or keep the original."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "胶片显影失败，请重试或保留原片。"
+            "value" : "照片处理失败，请重试或保留原片。"
           }
         }
       }
@@ -2677,13 +2677,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Yellow marks 18% grey at the current exposure. Red and cyan follow it. Film metering stays active in Auto even when the histogram is hidden."
+            "value" : "Yellow marks 18% grey at the current exposure. Red and cyan follow it. Hiding the histogram leaves metering active. LUTs use scene grey."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "黄线标出当前曝光下的 18% 中灰。高光红线和阴影青线按设定的档差跟随。隐藏直方图后，自动模式仍按胶卷测光。"
+            "value" : "黄线标出当前曝光下的 18% 中灰。高光红线和阴影青线按设定的档差跟随。隐藏直方图不影响测光。使用 LUT 时以场景中灰为准。"
           }
         }
       }
@@ -2830,13 +2830,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FUJIFILM 400, TRI-X 400 and the three CineStill stocks use approximate profiles. Colours and markings can vary by batch and scan."
+            "value" : "FUJIFILM 400 and TRI-X 400 use manufacturer curves with approximate development models. The three CineStill stocks use related cinema films as references. Colours and markings vary by batch and scan."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "FUJIFILM 400、TRI-X 400 和三款 CineStill 使用近似配方。色彩和片边可能随批次和冲扫方式变化。"
+            "value" : "FUJIFILM 400 和 TRI-X 400 采用原厂曲线，部分显影参数仍为近似值。三款 CineStill 以电影胶片为参考。色彩和片边可能随批次和冲扫方式变化。"
           }
         }
       }
@@ -3147,6 +3147,312 @@
         }
       }
     },
+    "camera.lut.choose" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择"
+          }
+        }
+      }
+    },
+    "camera.lut.delete" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete filter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除滤镜"
+          }
+        }
+      }
+    },
+    "camera.lut.deleteHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved and pending photos keep their original look."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已拍和待保存的照片都会保留原有风格。"
+          }
+        }
+      }
+    },
+    "camera.lut.failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t read or save the 3D LUT."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法读取或保存 3D LUT。"
+          }
+        }
+      }
+    },
+    "camera.lut.file" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "文件"
+          }
+        }
+      }
+    },
+    "camera.lut.filter" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Film looks"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "胶片效果"
+          }
+        }
+      }
+    },
+    "camera.lut.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A 3D LUT works independently of built-in film simulation. Each has its own roll counter and a neutral film edge bearing its display name. Choose a look in the Film menu."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "3D LUT 与内置胶卷二选一。每张 LUT 独立计数，中性片边会印上显示名称。可在「胶片」中切换。"
+          }
+        }
+      }
+    },
+    "camera.lut.import" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import 3D LUT"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入 3D LUT"
+          }
+        }
+      }
+    },
+    "camera.lut.input" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Input colour space"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入色彩空间"
+          }
+        }
+      }
+    },
+    "camera.lut.invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a UTF-8 3D .cube file with 2–65 points per axis, up to 16 MiB, without a 1D curve."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请选择 UTF-8 编码的三维 .cube 文件（2–65 阶，最大 16 MiB，不含 1D 曲线）。"
+          }
+        }
+      }
+    },
+    "camera.lut.legacy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Previous filter · Replay only"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "旧版滤镜 · 仅用于回放"
+          }
+        }
+      }
+    },
+    "camera.lut.name" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Display name"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示名称"
+          }
+        }
+      }
+    },
+    "camera.lut.nameHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a unique name of 1–40 characters. It will be printed on the film edge."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入 1 到 40 个字符的唯一名称，片边会印上这个名字。"
+          }
+        }
+      }
+    },
+    "camera.lut.none" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Built-in film"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置胶卷"
+          }
+        }
+      }
+    },
+    "camera.lut.output" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Output colour space"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输出色彩空间"
+          }
+        }
+      }
+    },
+    "camera.lut.profileHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the colour spaces specified by the LUT maker. The LUT handles the final display rendering. Log-to-Log LUTs are unsupported."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请按制作者的说明选择输入和输出。LUT 独立完成最终显示渲染，不支持输出为 Log 的创意表。"
+          }
+        }
+      }
+    },
+    "camera.lut.rename" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rename filter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重命名滤镜"
+          }
+        }
+      }
+    },
+    "camera.lut.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "3D LUT filters"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "3D LUT 滤镜"
+          }
+        }
+      }
+    },
     "camera.metering" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3221,13 +3527,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "From film middle grey  %@"
+            "value" : "From middle grey  %@"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相对胶片中灰  %@"
+            "value" : "相对中灰  %@"
           }
         }
       }
@@ -3725,13 +4031,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PHOTO uses a processed JPEG from the camera. Film processing follows its embedded colour profile and cannot restore clipped highlights. The finder uses a preview stream for all formats."
+            "value" : "PHOTO uses the embedded colour profile of a processed JPEG. All formats use a separate preview stream. When shooting RAW, matching frames help refine subsequent previews. The still keeps its own contrast and may retain detail lost in the finder."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "PHOTO 使用相机处理过的 JPEG。胶片模拟会使用照片的色彩描述，无法恢复已裁切的高光。所有格式均使用独立的取景预览。"
+            "value" : "PHOTO 按相机处理过的 JPEG 色彩描述显影，无法恢复截白细节。所有格式均使用独立取景流。拍摄 RAW 时，相机会用匹配的原片校准后续取景。原片保留自身反差，可能记录到取景器里看不到的高光细节。"
           }
         }
       }
@@ -3783,6 +4089,193 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "专业"
+          }
+        }
+      }
+    },
+    "camera.program" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exposure mode"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "曝光模式"
+          }
+        }
+      }
+    },
+    "camera.program.Av" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Av · Aperture priority"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Av · 光圈优先"
+          }
+        }
+      }
+    },
+    "camera.program.Av.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set aperture and ISO. Av meters film time. A simulated aperture can shorten the actual exposure."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设定光圈和 ISO，自动调节胶片快门。模拟收光圈时实际曝光时间会缩短。"
+          }
+        }
+      }
+    },
+    "camera.program.M" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "M · Manual"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "M · 手动曝光"
+          }
+        }
+      }
+    },
+    "camera.program.Tv" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tv · Shutter priority"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tv · 快门优先"
+          }
+        }
+      }
+    },
+    "camera.program.Tv.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set film time and ISO. Tv meters aperture. A simulated aperture can shorten the actual exposure."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设定胶片快门和 ISO，自动调节光圈。模拟收光圈时实际曝光时间会缩短。"
+          }
+        }
+      }
+    },
+    "camera.dial.aperture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aperture"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "光圈"
+          }
+        }
+      }
+    },
+    "camera.program.simulated" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Simulated · Sensor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模拟 · 实际"
+          }
+        }
+      }
+    },
+    "camera.reciprocity" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reciprocity compensation"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "倒易律补偿"
+          }
+        }
+      }
+    },
+    "camera.reciprocity.short" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reciprocity"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "倒易"
+          }
+        }
+      }
+    },
+    "camera.reciprocity.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Av and Tv simulate reduced film sensitivity on long exposures. Turn on to compensate automatically. Depth of field and motion blur follow the actual sensor settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Av 和 Tv 模拟胶片长曝光时的感光度下降。开启后自动补偿。景深和拖影由镜头实际光圈和传感器曝光时间决定。"
           }
         }
       }
@@ -4030,13 +4523,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Film looks use a spectral model with separate grain and highlight diffusion. Graded photos are exported in Display P3."
+            "value" : "Built-in films use a spectral model with grain and highlight diffusion. A custom LUT renders the camera image independently. Graded photos are exported in Display P3."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "胶片效果使用光谱模型，单独模拟颗粒与高光扩散。调色成片以 Display P3 输出。"
+            "value" : "内置胶卷使用光谱模型，模拟颗粒与高光扩散。自定义 LUT 独立处理相机画面。调色成片以 Display P3 输出。"
           }
         }
       }
@@ -5776,6 +6269,74 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "传感器 FPS"
+          }
+        }
+      }
+    },
+    "field.sensorFps.enter" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter sensor FPS"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "手动输入传感器 FPS"
+          }
+        }
+      }
+    },
+    "field.sensorFps.fixed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This format supports only the listed frame rates."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此格式仅支持下列帧率。"
+          }
+        }
+      }
+    },
+    "field.sensorFps.invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a supported frame rate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入此格式支持的帧率。"
+          }
+        }
+      }
+    },
+    "field.sensorFps.precision" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use up to three decimal places. Check the camera’s recording limits before shooting."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最多保留三位小数。拍摄前请核对相机的实际录制范围。"
           }
         }
       }

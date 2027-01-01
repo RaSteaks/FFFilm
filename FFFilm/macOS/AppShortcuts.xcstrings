@@ -59,6 +59,20 @@
         }
       }
     },
+    "Open the film camera in ${applicationName}" : {
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringSet" : {
+            "state" : "new",
+            "values" : [
+              "Open the film camera in ${applicationName}",
+              "Open ${applicationName} camera"
+            ]
+          }
+        }
+      }
+    },
     "Show the ${applicationName} summary total" : {
       "localizations" : {
         "zh-Hans" : {

@@ -16,12 +16,13 @@ final class CameraPreferences {
     static let shared: CameraPreferences = {
         #if DEBUG && targetEnvironment(simulator)
         if let fixture = CameraFixtureLibrary.current {
-            return CameraPreferences(defaults: fixture.defaults)
+            return CameraPreferences(defaults: fixture.defaults, lutRoot: fixture.root.appending(path: "LUTs"))
         }
         #endif
         return CameraPreferences()
     }()
     private let defaults: UserDefaults
+    let luts: CameraLUTLibrary
 
     var home: CameraHome? {
         didSet { defaults.set(home?.rawValue, forKey: CameraPreference.home) }
@@ -30,9 +31,16 @@ final class CameraPreferences {
     var stock: FilmStock {
         didSet {
             defaults.set(stock.rawValue, forKey: CameraPreference.stock)
+            // An unreadable LUT can still have a saved selection. An explicit
+            // film choice supersedes it, including a tap on the fallback stock.
+            luts.deselect()
             if stock != oldValue { stockDidChange?() }
         }
     }
+    // Retain the last built-in stock only as the return selection.
+    var simulatedStock: FilmStock? { luts.selected == nil ? stock : nil }
+    var look: CameraLook { luts.selected?.look ?? .stock(stock) }
+    var looks: [CameraLook] { FilmStock.allCases.map(CameraLook.stock) + luts.available.map(\.look) }
     var aspect: PhotoAspect { didSet { defaults.set(aspect.rawValue, forKey: CameraPreference.aspect) } }
     var metering: CameraMeteringMode { didSet { defaults.set(metering.rawValue, forKey: CameraPreference.metering) } }
     var mirror: Bool { didSet { defaults.set(mirror, forKey: CameraPreference.mirror) } }
@@ -44,12 +52,16 @@ final class CameraPreferences {
     var plain: Bool { didSet { defaults.set(plain, forKey: CameraPreference.plain) } }
     var original: Bool { didSet { defaults.set(original, forKey: CameraPreference.original) } }
     var autoCorrectScan: Bool { didSet { defaults.set(autoCorrectScan, forKey: CameraPreference.autoCorrectScan) } }
+    var compensateReciprocity: Bool {
+        didSet { defaults.set(compensateReciprocity, forKey: CameraPreference.compensateReciprocity) }
+    }
     var tint: Int { didSet { defaults.set(tint, forKey: CameraPreference.tint) } }
     /// The still format to use wherever the lens offers it.
     var format: CameraSignal { didSet { defaults.set(format.rawValue, forKey: CameraPreference.format) } }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, lutRoot: URL = .applicationSupportDirectory.appending(path: "CameraLUTs-v1")) {
         self.defaults = defaults
+        luts = CameraLUTLibrary(defaults: defaults, root: lutRoot)
         home = defaults.string(forKey: CameraPreference.home).flatMap(CameraHome.init)
         stock = defaults.string(forKey: CameraPreference.stock).flatMap(FilmStock.init) ?? .gold200
         aspect = defaults.string(forKey: CameraPreference.aspect).flatMap(PhotoAspect.init) ?? .classic
@@ -65,6 +77,7 @@ final class CameraPreferences {
         plain = defaults.bool(forKey: CameraPreference.plain)
         original = defaults.bool(forKey: CameraPreference.original)
         autoCorrectScan = defaults.bool(forKey: CameraPreference.autoCorrectScan)
+        compensateReciprocity = defaults.object(forKey: CameraPreference.compensateReciprocity) as? Bool ?? true
         let storedTint = defaults.integer(forKey: CameraPreference.tint)
         tint = PhotoRecipe.tintRange.contains(storedTint) ? storedTint : 0
         let storedFormat = defaults.string(forKey: CameraPreference.format).flatMap(CameraSignal.init)
@@ -74,7 +87,8 @@ final class CameraPreferences {
     func recipe(portrait: Bool, front: Bool, signal: CameraSignal, kelvin: Float, seed: UInt32) -> PhotoRecipe {
         PhotoRecipe(stock: stock, aspect: aspect, portrait: portrait, mirror: front && mirror,
                     savePlain: plain, saveOriginal: original, seed: seed, signal: signal,
-                    whiteBalanceKelvin: kelvin, tint: tint, edgePosition: edgePosition)
+                    whiteBalanceKelvin: kelvin, spectralLight: FilmIllumination(kelvin: kelvin, duv: nil),
+                    tint: tint, edgePosition: edgePosition, lut: luts.selected)
     }
 }
 
@@ -99,28 +113,49 @@ private actor CameraFilmReferences {
 private actor FinderRenderer {
     private let renderer = FilmPhotoRenderer()
     private var nextHistogram: TimeInterval = 0
+    private var nextPriorityReading: TimeInterval = 0
     private var histogramSession: UUID?
 
-    /// Read the selected patch against the histogram's film-grey reference
-    /// even when the overlay is hidden. Never feed this back into Pro ISO/time.
-    func manualOffset(_ frame: CameraFrame, region: CGRect, recipe: PhotoRecipe) throws -> Float? {
+    struct Reading: Sendable {
+        let offset: Float
+        var saturated = false
+    }
+
+    /// Read the selected patch against the histogram's film-grey reference.
+    /// Only the uncorrected SDR buffer tells us if the meter ran out of headroom.
+    func regionalReading(_ frame: CameraFrame, region: CGRect, recipe: PhotoRecipe) throws -> Reading? {
         let area = CameraSampleMeter(region: region)
-        guard let level = area.meanLight(frame.sensor, previewCorrection: frame.previewCorrection) else { return nil }
+        guard let sample = area.reading(frame.sensor, previewCorrection: frame.previewCorrection,
+                                       response: frame.response) else { return nil }
         let gray = try renderer.middleGrayOffset(recipe: recipe)
-        return log2(max(level, 0.001) / 0.18) - gray
+        return Reading(offset: log2(max(sample.level, 0.001) / 0.18) - gray, saturated: sample.saturated)
     }
 
     func make(_ frame: CameraFrame, recipe: PhotoRecipe, quality: FinderQuality, fullField: Bool,
-              histogramSession session: UUID?, film: CameraFilmReference?) throws -> (image: CIImage, histogram: CameraHistogram?) {
+              histogramSession session: UUID?, film: CameraFilmReference?,
+              priority: CameraMeteringTarget?) throws -> (image: CIImage, histogram: CameraHistogram?, reading: Reading?) {
         try autoreleasepool {
             let now = CACurrentMediaTime()
+            var reading: Reading?
+            if let priority, now >= nextPriorityReading {
+                nextPriorityReading = now + 0.25
+                switch priority {
+                case .smart:
+                    // Custom exposure has zero device bias. Account for the
+                    // film and both filters here, once, before the user trim.
+                    reading = Reading(offset: frame.systemExposureOffset - (try renderer.middleGrayOffset(recipe: recipe)))
+                case .region(let area):
+                    reading = try regionalReading(frame, region: area, recipe: recipe)
+                }
+            }
             var histogram: CameraHistogram?
-            if let session, let film, film.stock == recipe.stock, !fullField, session != histogramSession || now >= nextHistogram {
-                // The device meters for the stock. The displayed grey line
-                // also accounts for the user's trim in the developed print.
-                let offset = try recipe.pro == nil && recipe.tint == 0
-                    ? film.offset(at: frame.meter.kelvin)
-                    : renderer.middleGrayOffset(recipe: recipe)
+            if let session, film?.stock == recipe.simulatedStock, !fullField, session != histogramSession || now >= nextHistogram {
+                let offset: Float
+                if let film, recipe.pro == nil && recipe.tint == 0 {
+                    offset = film.offset(at: frame.meter.kelvin, duv: recipe.illuminantOffset)
+                } else {
+                    offset = try renderer.middleGrayOffset(recipe: recipe)
+                }
                 histogram = CameraHistogram(frame: frame, recipe: recipe, filmOffset: offset)
                 histogramSession = session
                 nextHistogram = now + 1.0 / 8
@@ -135,7 +170,7 @@ private actor FinderRenderer {
             case 270: image.oriented(recipe.mirror ? .left : .right)
             default: image
             }
-            return (oriented, histogram)
+            return (oriented, histogram, reading)
         }
     }
 }
@@ -152,6 +187,11 @@ final class CameraFeed {
         let transition: UUID?
         let histogram: CameraHistogram?
         var sharedAspect: CGFloat?
+        var lutID: UUID?
+        var spectralLight: FilmIllumination?
+        var lightField: FilmLightField?
+        var fieldRotation: CGFloat?
+        var hardwareZoom: CGFloat = 1
 
         /// Metal can hand back a drawable of the previous size after a resize.
         /// Keep its aspect constant across the handoff. Pad the developed crop
@@ -178,6 +218,10 @@ final class CameraFeed {
     }
     @ObservationIgnored var firstPresentation: (@Sendable () -> Void)?
     @ObservationIgnored private(set) var sessionID = UUID()
+    // Switching a filter off also needs a new drawable. Distinguish a
+    // pending presentation from a confirmed, unfiltered picture.
+    enum LUTPresentation: Equatable { case pending, displayed(UUID?) }
+    private(set) var lut: LUTPresentation = .displayed(nil)
     var image: CIImage? { frame?.image }
     private(set) var presented = false
     // Only the histogram overlay subscribes to these lower-rate samples.
@@ -189,11 +233,17 @@ final class CameraFeed {
             if frame == nil && oldValue != nil {
                 sessionID = UUID()
                 presented = false
+                lut = .displayed(nil)
                 histogram = nil
                 filmOffset = nil
                 load = FinderLoad()
                 transition = nil
                 heldAspect = nil
+            } else if frame?.lutID != oldValue?.lutID {
+                // The surface discards older in-flight submissions on a new
+                // session. A headless feed has no separate display queue.
+                sessionID = UUID()
+                lut = present == nil ? .displayed(frame?.lutID) : .pending
             }
             present?(frame, sessionID)
         }
@@ -201,6 +251,18 @@ final class CameraFeed {
     @ObservationIgnored private var load = FinderLoad()
     @ObservationIgnored private(set) var transition: UUID?
     private(set) var heldAspect: PhotoAspect?
+
+    func presentation(for session: UUID) -> (@Sendable () -> Void)? {
+        let startup = presented ? nil : firstPresentation
+        guard lut == .pending else { return startup }
+        return { [weak self] in
+            startup?()
+            Task { @MainActor [weak self] in
+                guard let self, session == self.sessionID, self.lut == .pending else { return }
+                self.lut = .displayed(self.frame?.lutID)
+            }
+        }
+    }
 
     // The outgoing crop cannot supply newly exposed pixels. Keep it in its
     // original gate until Metal presents the first common-field texture.
@@ -250,7 +312,8 @@ enum CameraLockState: Equatable {
 
 @MainActor @Observable
 final class FilmCameraModel {
-    static func prewarmMetering(for stock: FilmStock) {
+    static func prewarmMetering(for stock: FilmStock?) {
+        guard let stock else { return }
         // Give layout and the lens queue priority over this optional readback.
         // The shared actor caches successes only. The normal request retries
         // a failed warm-up and presents errors for the current film.
@@ -260,7 +323,7 @@ final class FilmCameraModel {
     }
 
     func prepareDisplay() async {
-        let display = await NegativeMetalRenderer.finder(stock: preferences.stock)
+        let display = await NegativeMetalRenderer.finder(stock: preferences.simulatedStock)
         guard !Task.isCancelled else { return }
         guard let display else { previewFailed(); return }
         feed.display = display
@@ -282,6 +345,36 @@ final class FilmCameraModel {
     private(set) var shooting = false
     private(set) var returning = false
     private(set) var controls = CameraControls()
+    var acceptsBias: Bool { controls.manual?.program != .manual }
+    private var meteringCurve: FilmReciprocity {
+        guard let stock = preferences.simulatedStock, preferences.compensateReciprocity else { return .linear }
+        return FilmReciprocity(stock: stock)
+    }
+    // Hardware confirmation alone can still describe the last M exposure.
+    // The automatic axis is deliberately absent: tracking a moving subject
+    // must not keep disabling the shutter after the initial reading.
+    private struct PriorityRequest: Equatable {
+        let program: CameraManual.Program
+        let target: CameraMeteringTarget
+        let stock: FilmStock?
+        let compensate: Bool
+    }
+    private var priorityRequest: PriorityRequest? {
+        guard let manual = controls.manual, manual.program != .manual else { return nil }
+        return PriorityRequest(program: manual.program, target: meteringTarget, stock: preferences.simulatedStock,
+                               compensate: preferences.simulatedStock != nil && preferences.compensateReciprocity)
+    }
+    private struct PriorityMeter {
+        var request: PriorityRequest?
+        var steps = 0
+        var ready = false
+    }
+    private var priorityMeter = PriorityMeter()
+    private var priorityReady: Bool {
+        guard let request = priorityRequest else { return true }
+        return priorityMeter.ready && priorityMeter.request == request
+    }
+    private(set) var exposureLimit: Float?
     private var focusedSensorPoint: CGPoint?
     private var showingFocus = false
     private(set) var lock = CameraLockState.off
@@ -295,8 +388,13 @@ final class FilmCameraModel {
     private var sessionPreference: CameraSignal?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var lastMeter = CameraMeter()
+    @ObservationIgnored private var observer: (speed: Bool, value: CameraObserver)?
+    @ObservationIgnored private var spectralLight = FilmIllumination.daylight
+    @ObservationIgnored private var illuminantTime: TimeInterval?
     @ObservationIgnored private(set) var sample: CameraFrame?
-    @ObservationIgnored var finderCovered = false
+    @ObservationIgnored var finderCovered = false {
+        didSet { if !finderCovered { refreshLUT() } }
+    }
     private var frameSize = CGSize.zero
     private(set) var sharedAspect: CGFloat?
     @ObservationIgnored private var requestedLens: String?
@@ -357,7 +455,7 @@ final class FilmCameraModel {
     }
     #endif
 
-    var position: RollPosition { delivery.position(preferences.stock) }
+    var position: RollPosition { delivery.position(for: preferences.look) }
     var authorized: Bool { camera.authorized }
     var finderAspect: PhotoAspect { feed.heldAspect ?? preferences.aspect }
     var finderRotation: CGFloat { setup?.lens.front == true ? -angle : angle }
@@ -372,16 +470,39 @@ final class FilmCameraModel {
     }
 
     func selectStock(_ stock: FilmStock) {
-        guard !shooting, preferences.stock != stock else { return }
+        guard !shooting else { return }
         preferences.stock = stock
         prepareMetering()
+    }
+
+    func selectLook(_ look: CameraLook) throws {
+        guard !shooting else { return }
+        switch look {
+        case .stock(let stock): selectStock(stock)
+        case .lut(let id, _):
+            guard id != preferences.luts.selected?.id else { return }
+            guard let item = preferences.luts.items.first(where: { $0.id == id }) else { throw CameraLUT.Failure.format }
+            try preferences.luts.select(item)
+        }
     }
 
     /// A fast swipe may supersede a cold chart calculation. Never submit
     /// the previous stock's bias after a new choice or camera connection.
     private func prepareMetering() {
-        let stock = preferences.stock
-        guard isActive, !shooting, requestedStock != stock else { return }
+        guard isActive, !shooting else { return }
+        guard let stock = preferences.simulatedStock else {
+            // A LUT meters the camera scene directly. Cancel a pending film
+            // chart and remove its hardware bias even when returning to Auto.
+            requestedStock = nil
+            referenceTask?.cancel()
+            feed.filmOffset = nil
+            if controls.film != nil {
+                controls.film = nil
+                if configured { camera.adjust(controls, at: nil) }
+            }
+            return
+        }
+        guard requestedStock != stock else { return }
         requestedStock = stock
         referenceTask?.cancel()
         guard controls.film?.stock != stock else { return }
@@ -390,13 +511,13 @@ final class FilmCameraModel {
         referenceTask = Task { [weak self] in
             do {
                 let reference = try await CameraFilmReferences.shared.reference(for: stock)
-                guard let self, !Task.isCancelled, token == generation, preferences.stock == stock else { return }
+                guard let self, !Task.isCancelled, token == generation, preferences.simulatedStock == stock else { return }
                 controls.film = reference
                 // If discovery is still running, the configured event sends
                 // the complete set of controls once the new lens is ready.
                 if configured { camera.adjust(controls, at: nil) }
             } catch {
-                guard let self, !Task.isCancelled, token == generation, preferences.stock == stock else { return }
+                guard let self, !Task.isCancelled, token == generation, preferences.simulatedStock == stock else { return }
                 previewFailed()
             }
         }
@@ -416,8 +537,18 @@ final class FilmCameraModel {
         }
     }
 
+    /// Reuse the owned frame for a filter change, including changes made
+    /// under a sheet. Long sensor exposures need not delay the new look.
+    func refreshLUT() {
+        prepareMetering()
+        guard live, !finderCovered, let sample, let setup,
+              feed.frame?.lutID != preferences.luts.selected?.id else { return }
+        renderFinder(sample, setup: setup)
+    }
+
     var canShoot: Bool {
-        live && isActive && setup != nil && sessionPreference == preferences.format && controls.film?.stock == preferences.stock
+        live && isActive && setup != nil && sessionPreference == preferences.format && controls.film?.stock == preferences.simulatedStock
+            && priorityReady && feed.lut == .displayed(preferences.luts.selected?.id)
             && lock != .settling && !shooting && !returning && delivery.canAccept
     }
 
@@ -464,10 +595,13 @@ final class FilmCameraModel {
     }
 
     private func clearSample() {
+        resetPriority()
         referenceTask?.cancel()
         configured = false
         requestedStock = nil
         sample = nil
+        observer = nil
+        illuminantTime = nil
         hasSample = false
         applied = nil
     }
@@ -636,7 +770,7 @@ final class FilmCameraModel {
                 error = key
             }
         case .frame(let frame, let release):
-            guard isActive, let setup else { release(.normal); return }
+            guard isActive, let setup, frame.hardwareZoom == hardwareZoom else { release(.normal); return }
             let newGeometry = !live || frameSize != frame.image.extent.size || angle != frame.rotation
             if !live {
                 live = true
@@ -647,12 +781,20 @@ final class FilmCameraModel {
                 previous = nil
             }
             lastMeter = frame.meter
+            let now = CACurrentMediaTime()
+            let observation = FilmIllumination(kelvin: lastMeter.kelvin, duv: lastMeter.whitePoint?.duv)
+            if let illuminantTime {
+                spectralLight.follow(observation, elapsed: now - illuminantTime)
+            } else {
+                spectralLight = observation
+            }
+            illuminantTime = now
             sample = frame
             // Preferences may also change in a second window. Keep the shot
             // being captured on its original stock until it has been handed off.
-            if requestedStock != preferences.stock { prepareMetering() }
-            if controls.manual == nil, let film = controls.film, film.stock == preferences.stock {
-                let offset = (film.offset(at: frame.meter.kelvin) * 100).rounded() / 100
+            if requestedStock != preferences.simulatedStock { prepareMetering() }
+            if controls.manual == nil, let film = controls.film, film.stock == preferences.simulatedStock {
+                let offset = (film.offset(at: frame.meter.kelvin, duv: frame.meter.whitePoint?.duv ?? 0) * 100).rounded() / 100
                 if feed.filmOffset != offset { feed.filmOffset = offset }
             }
             if !hasSample { hasSample = true }
@@ -692,19 +834,35 @@ final class FilmCameraModel {
         let canReadHistogram = feed.frame != nil && (feed.presented || feed.present == nil)
         let histogramSession = preferences.showHistogram && canReadHistogram ? token : nil
         if histogramSession == nil, feed.histogram != nil { feed.histogram = nil }
+        // Reprinting a cached frame for a filter or crop is not a new meter sample.
+        let confirmed = frame.confirmedManual == controls.manual && frame.metering == controls.metering
+        let priority = release != nil && !shooting && confirmed ? priorityRequest : nil
+        let manual = controls.manual
+        let bias = controls.bias
         Task { [weak self, renderer, recipe, quality, film = controls.film] in
             defer { release?(load) }
             do {
                 let output = try await renderer.make(frame, recipe: recipe, quality: quality,
-                                                     fullField: transition != nil, histogramSession: histogramSession, film: film)
+                                                     fullField: transition != nil, histogramSession: histogramSession,
+                                                     film: film, priority: priority?.target)
                 guard let self, self.live, self.isActive, !self.finderCovered, token == self.generation,
                       transition == self.feed.transition,
                       recipe.aspect == self.preferences.aspect, recipe.stock == self.preferences.stock,
                       recipe.portrait == self.portrait, recipe.pro == self.pro, recipe.tint == self.preferences.tint,
-                      recipe.cropZoom == self.cropZoom, recipe.seed == self.previewSeed else { return }
+                      recipe.filmExposure == nil || manual == self.controls.manual,
+                      recipe.lut?.id == self.preferences.luts.selected?.id,
+                      frame.hardwareZoom == self.hardwareZoom, recipe.cropZoom == self.cropZoom,
+                      recipe.seed == self.previewSeed else { return }
                 self.feed.frame = CameraFeed.Frame(image: output.image, transition: transition,
                                                    histogram: self.preferences.showHistogram ? output.histogram : nil,
-                                                   sharedAspect: recipe.sharedAspect)
+                                                   sharedAspect: recipe.sharedAspect, lutID: recipe.lut?.id,
+                                                   spectralLight: recipe.spectralLight, lightField: recipe.lightField,
+                                                   fieldRotation: frame.rotation, hardwareZoom: frame.hardwareZoom)
+                if let priority, let reading = output.reading, reading.offset.isFinite, let exposure = recipe.filmExposure,
+                   !self.shooting, self.controls.bias == bias,
+                   self.controls.manual == frame.confirmedManual, priority == self.priorityRequest {
+                    self.followMeter(reading, for: priority, measured: frame.meter, exposure: exposure, setup: setup)
+                }
             } catch {
                 guard let self, token == self.generation else { return }
                 self.previewFailed()
@@ -718,17 +876,49 @@ final class FilmCameraModel {
     }
 
     private var cropZoom: CGFloat { setup?.cropsInRenderer == true ? controls.zoom : 1 }
+    private var hardwareZoom: CGFloat { setup?.cropsInRenderer == false ? controls.zoom : 1 }
 
     /// The finder shows a selfie mirrored, whatever the saved photo does.
-    private func recipe(_ setup: CameraSetup, preview: Bool) -> PhotoRecipe {
+    private func recipe(_ setup: CameraSetup, preview: Bool, comparingStocks: Bool = false) -> PhotoRecipe {
         // The finder is always colour-managed SDR. Only a shutter exposure
         // carries the selected RAW signal and its unclipped highlights.
         var recipe = preferences.recipe(portrait: portrait, front: setup.lens.front,
                                         signal: preview ? .photo : setup.signal, kelvin: lastMeter.kelvin, seed: previewSeed)
         if preview { recipe.mirror = setup.lens.front }
+        recipe.whitePoint = lastMeter.whitePoint
         recipe.pro = pro
+        recipe.filmExposure = controls.manual?.filmExposure(meter: lastMeter, setup: setup, stock: recipe.simulatedStock)
         recipe.sharedAspect = sharedAspect
         recipe.cropZoom = cropZoom
+        // The first DNG verifies the actual decoder and capture dimensions.
+        // Start on the same general observer in both preview and output.
+        let speed = setup.signal == .bayerRAW || (controls.manual != nil && setup.seconds != nil) || lock.held.contains(.exposure)
+        if let observer, observer.speed == speed { recipe.observer = observer.value }
+        // Keep the scene estimate for comparing built-in films, but do not
+        // prepare or journal a film illumination map for a standalone LUT.
+        if recipe.sceneLUT != nil && !comparingStocks {
+            recipe.observer = nil
+            recipe.spectralLight = nil
+            recipe.lightField = nil
+            return recipe
+        }
+        // Freeze the latest rendered estimate at the shutter. The RAW
+        // decoder and the next AWB reading must not choose a new prior.
+        recipe.spectralLight = preview ? spectralLight : (feed.frame?.spectralLight ?? spectralLight)
+        if let sample, sample.hardwareZoom == hardwareZoom {
+            // A pending turn or framing change must not reuse a map in
+            // different coordinates. Register from the actual finder gate.
+            let current = sample.lightField.framed(size: sample.image.extent.size, recipe: recipe,
+                                                   previewCorrection: sample.previewCorrection)
+            if !preview, let shown = feed.frame, shown.fieldRotation == sample.rotation,
+               shown.hardwareZoom == sample.hardwareZoom,
+               let previous = shown.lightField, previous.window == current.window,
+               previous.guideEV == current.guideEV, !current.pixels.isEmpty {
+                recipe.lightField = previous
+            } else {
+                recipe.lightField = current
+            }
+        }
         return recipe
     }
 
@@ -743,18 +933,20 @@ final class FilmCameraModel {
         var zoom: CGFloat = 1
         var pro: PhotoRecipe.Pro?
         var tint: Int = 0
+        var customLooks: [CameraLook] = []
+        var priority: CameraManual.Program?
     }
 
     var comparison: Comparison {
         Comparison(lens: setup?.lens.id, signal: setup?.signal ?? .photo, ready: hasSample,
                    aspect: preferences.aspect, portrait: portrait, rotation: angle, zoom: controls.zoom, pro: pro,
-                   tint: preferences.tint)
+                   tint: preferences.tint, customLooks: preferences.luts.available.map(\.look), priority: controls.manual?.program)
     }
 
     /// One finder frame with its framing, so a moving subject cannot bias the comparison.
     func comparisonSample() -> (image: CIImage, recipe: PhotoRecipe)? {
         guard let sample, let setup else { return nil }
-        return (sample.image, recipe(setup, preview: true))
+        return (sample.image, recipe(setup, preview: true, comparingStocks: true))
     }
 
     func previewFailed() {
@@ -848,8 +1040,13 @@ final class FilmCameraModel {
 
     private func bounded(_ manual: CameraManual, _ setup: CameraSetup) -> CameraManual {
         var value = manual
+        if setup.iso == nil || setup.seconds == nil { value.program = .manual }
         if let iso = setup.iso { value.iso = min(iso.upperBound, max(iso.lowerBound, value.iso)) }
-        if let range = setup.seconds { value.seconds = min(range.upperBound, max(range.lowerBound, value.seconds)) }
+        if let range = value.program == .manual ? setup.seconds : setup.filmTimes {
+            value.seconds = min(range.upperBound, max(range.lowerBound, value.seconds))
+        }
+        value.aperture = value.program == .manual ? setup.apertures.lowerBound
+            : min(setup.apertures.upperBound, max(setup.apertures.lowerBound, value.aperture))
         value.focus = setup.manualFocus ? value.focus.map { min(1, max(0, $0)) } : nil
         return value
     }
@@ -857,6 +1054,7 @@ final class FilmCameraModel {
     func setManual(_ enabled: Bool) {
         guard live, let setup, !shooting, enabled != (controls.manual != nil) else { return }
         let manual = enabled ? manualSettings(from: lastMeter, setup: setup) : nil
+        resetPriority()
         // Keep the framing and close-focus selection when the exposure mode
         // changes. An automatic lens's 1× is already relative to the wide lens.
         if enabled, setup.lens.automatic {
@@ -874,19 +1072,86 @@ final class FilmCameraModel {
     }
 
     func setMeter(_ change: (inout CameraManual) -> Void) {
-        guard live, !shooting, var manual = controls.manual, let setup else { return }
+        guard live, !shooting, let previous = controls.manual, let setup else { return }
+        var manual = previous
         change(&manual)
-        controls.manual = bounded(manual, setup)
+        if previous.program != .manual, manual.program == .manual {
+            // Returning to M removes the simulated iris. Start from its real
+            // sensor duration so the switch does not blow out the next frame.
+            manual.seconds = previous.sensorTime(native: setup.apertures.lowerBound)
+        }
+        manual = bounded(manual, setup)
+        if previous.program == manual.program, manual.program != .manual,
+           manual.iso != previous.iso || manual.seconds != previous.seconds || manual.aperture != previous.aperture
+            || manual.filterLoss != previous.filterLoss {
+            // Apply the reciprocal change immediately, even if the shutter
+            // follows the dial before the next metered frame arrives.
+            let curve = meteringCurve
+            let target = previous.exposure(curve) * exp2(manual.filterLoss - previous.filterLoss)
+            manual.match(target, curve: curve, on: setup)
+        }
+        if manual.program != previous.program { resetPriority() }
+        controls.manual = manual
         if manual.focus != nil {
             showingFocus = false
             if !canAimMeter { focusedSensorPoint = nil }
         }
+        controls.metering = deviceMetering
         camera.adjust(controls, at: nil)
     }
 
     func setBias(_ bias: Float) {
-        guard !shooting, let setup, controls.manual == nil else { return }
+        guard !shooting, let setup, acceptsBias else { return }
+        let previous = controls.bias
         controls.bias = min(setup.bias.upperBound, max(setup.bias.lowerBound, bias))
+        if var manual = controls.manual {
+            let curve = meteringCurve
+            manual.match(manual.exposure(curve) * exp2(Double(controls.bias - previous)), curve: curve, on: setup)
+            controls.manual = manual
+        }
+        camera.adjust(controls, at: nil)
+    }
+
+    private func resetPriority() {
+        priorityMeter = PriorityMeter()
+        exposureLimit = nil
+    }
+
+    /// Positive error is overexposure. The print always includes film failure.
+    /// With compensation off only the meter ignores this loss.
+    private func followMeter(_ reading: FinderRenderer.Reading, for request: PriorityRequest,
+                             measured: CameraMeter, exposure: FilmExposure, setup: CameraSetup) {
+        guard var manual = controls.manual, manual.program != .manual else { return }
+        let ignored = request.compensate ? 0 : Float(exposure.reciprocityLoss)
+        let error = reading.offset - controls.bias + ignored
+        if priorityMeter.request != request { priorityMeter = PriorityMeter(request: request) }
+        // Channel clipping gives only a lower bound on incident light. Keep
+        // the reciprocal dial setting when more light cannot be measured,
+        // but still allow a bright patch to drive the exposure back down.
+        var residual = error
+        if abs(error) > 0.08, !(reading.saturated && error < 0) {
+            let curve = meteringCurve
+            let actual = Double(measured.iso) * curve.effective(exposure.seconds) / (manual.aperture * manual.aperture)
+            let target = actual * exp2(-Double(error))
+            manual.match(target, curve: curve, on: setup)
+            residual = Float(log2(manual.exposure(curve) / target))
+            // Solve the first usable reading directly. Dampen subsequent
+            // changes and back away from clipped highlights in bounded steps.
+            if priorityMeter.ready || priorityMeter.steps > 0 || reading.saturated {
+                let step = min(1.5, max(-1.5, -Double(error) * 0.8))
+                manual.match(actual * exp2(step), curve: curve, on: setup)
+            }
+        }
+        let limit = abs(residual) > 0.08 ? (residual * 10).rounded() / 10 : nil
+        if exposureLimit != limit { exposureLimit = limit }
+        // As in Auto, allow five initial corrections plus a confirmed frame
+        // so the shutter remains usable on a moving scene.
+        guard manual != controls.manual, priorityMeter.ready || priorityMeter.steps < 5 else {
+            if !priorityMeter.ready { priorityMeter.ready = true }
+            return
+        }
+        if !priorityMeter.ready { priorityMeter.steps += 1 }
+        controls.manual = manual
         camera.adjust(controls, at: nil)
     }
 
@@ -902,14 +1167,22 @@ final class FilmCameraModel {
         case .smart:
             return sample.systemExposureOffset.isFinite ? sample.systemExposureOffset : nil
         case .region(let region):
-            return try await renderer.manualOffset(sample, region: region, recipe: recipe(setup, preview: true))
+            return try await renderer.regionalReading(sample, region: region, recipe: recipe(setup, preview: true))?.offset
         }
     }
 
     func setZoom(_ zoom: CGFloat) {
         guard !shooting, let setup else { return }
-        controls.zoom = min(setup.maxZoom, max(1, zoom))
-        if lock == .off, controls.manual == nil { controls.metering = meteringTarget }
+        let bounded = min(setup.maxZoom, max(1, zoom))
+        guard bounded != controls.zoom else { return }
+        controls.zoom = bounded
+        if !setup.cropsInRenderer {
+            // The displayed frame can stay on screen. Until a buffer for
+            // this field of view arrives, the shutter uses the global prior.
+            sample = nil
+            hasSample = false
+        }
+        if lock == .off { controls.metering = deviceMetering }
         camera.adjust(controls, at: nil)
     }
 
@@ -928,7 +1201,6 @@ final class FilmCameraModel {
               let oriented = NegativeFocusCoordinates.sensorPoint(focusedSensorPoint, rotation: 360 - angle) else {
             return nil
         }
-        let hardwareZoom = setup.cropsInRenderer ? 1 : controls.zoom
         let x = ((oriented.x - 0.5) * hardwareZoom + 0.5) * frameSize.width
         let y = ((oriented.y - 0.5) * hardwareZoom + 0.5) * frameSize.height
         // CI crop origins are bottom-left. View and sensor points use top-left.
@@ -947,11 +1219,20 @@ final class FilmCameraModel {
     }
 
     private func refreshMetering() {
-        guard live, controls.manual == nil, lock == .off else { return }
-        let target = meteringTarget
+        guard live, lock == .off else { return }
+        let target = deviceMetering
         guard controls.metering != target else { return }
         controls.metering = target
         camera.adjust(controls, at: nil)
+    }
+
+    // In Av/Tv only Smart reads the device's offset. Regional metering
+    // samples the chosen rectangle directly. M never meters a tap into a
+    // custom exposure command.
+    private var deviceMetering: CameraMeteringTarget {
+        guard let manual = controls.manual else { return meteringTarget }
+        if manual.program != .manual, case .smart(let point) = meteringTarget { return .smart(point) }
+        return .smart(CameraMeteringTarget.center)
     }
 
     private var meteringTarget: CameraMeteringTarget {
@@ -961,18 +1242,25 @@ final class FilmCameraModel {
         func sensor(_ point: CGPoint) -> CGPoint {
             Self.focusCoordinates(point, front: setup.lens.front, crop: crop, size: frameSize, angle: angle) ?? center
         }
-        let point = subjectPoint(in: crop).map(sensor) ?? center
+        let aim = subjectPoint(in: crop).map(sensor)
+        let point = aim ?? center
         // Map both corners through the same rotation and mirror as AF. The
         // order reverses for some orientations, so standardize before use.
         let start = sensor(.zero)
         let end = sensor(CGPoint(x: 1, y: 1))
         let field = CGRect(x: start.x, y: start.y, width: end.x - start.x, height: end.y - start.y).standardized
-        guard let region = preferences.metering.region(in: field, at: point) else { return .smart(point) }
+        var mode = preferences.metering
+        if mode == .smart, !setup.supportsExposurePoint, aim != nil, controls.manual != nil, acceptsBias {
+            // A lens with no native point cannot retarget its system meter.
+            // A deliberate tap still controls the automatic exposure axis.
+            mode = .partial
+        }
+        guard let region = mode.region(in: field, at: point) else { return .smart(point) }
         return .region(region)
     }
 
     var canAimMeter: Bool {
-        controls.manual != nil && preferences.metering.hasMovableRegion
+        controls.manual != nil && (preferences.metering.hasMovableRegion || (acceptsBias && preferences.metering == .smart))
     }
 
     /// 'point' is normalized to the image, not the enclosing view or film edge.
@@ -991,13 +1279,16 @@ final class FilmCameraModel {
                                                  size: frameSize, angle: angle) else { return }
         // The software crop is already undone. For hardware zoom, retain a
         // point relative to the unzoomed lens as well as the device request.
-        let hardwareZoom = setup.cropsInRenderer ? 1 : controls.zoom
         focusedSensorPoint = CGPoint(x: (sensor.x - 0.5) / hardwareZoom + 0.5,
                                      y: (sensor.y - 0.5) / hardwareZoom + 0.5)
         // With manual focus, a tap moves the meter only. No lens command.
-        guard locks || canFocus else { showingFocus = false; return }
+        guard locks || canFocus else {
+            showingFocus = false
+            refreshMetering()
+            return
+        }
         showingFocus = true
-        if controls.manual == nil { controls.metering = meteringTarget }
+        controls.metering = deviceMetering
         controls.lock = locks ? UUID() : nil
         lock = locks ? .settling : .off
         camera.adjust(controls, at: setup.focusPoint ? sensor : nil)
@@ -1023,7 +1314,7 @@ final class FilmCameraModel {
         controls.lock = nil
         lock = .off
         focusedSensorPoint = nil
-        controls.metering = controls.manual == nil ? meteringTarget : .smart(CameraMeteringTarget.center)
+        controls.metering = deviceMetering
         camera.adjust(controls, at: nil)
     }
 
@@ -1035,12 +1326,15 @@ final class FilmCameraModel {
 
     func takePhoto() {
         guard canShoot, let setup, delivery.beginCapture() else { return }
+        #if DEBUG
+        let pressed = CACurrentMediaTime()
+        #endif
         shooting = true
         let date = Date()
         let recipe = recipe(setup, preview: false)
         // Snapshot before the asynchronous disk check. The camera may rotate
         // or another window may change preferences before the callback.
-        Task { [self, recipe, angle] in
+        Task { [self, recipe, angle, manual = controls.manual, session = generation] in
             defer {
                 shooting = false
                 if stopAfterCapture || returning {
@@ -1073,16 +1367,28 @@ final class FilmCameraModel {
                 delivery.captureWarning = "camera.captureFailed"
                 return
             }
+            #if DEBUG
+            let acquired = CACurrentMediaTime()
+            #endif
             previewSeed = .random(in: .min ... .max)
             var measured = recipe
             measured.whiteBalanceKelvin = capture.meter.kelvin
-            if let finder = capture.finder {
-                measured.finderLight = await FilmPhotoRenderer.finderReference(finder, recipe: recipe)
-            }
+            measured.whitePoint = capture.meter.whitePoint
+            measured.filmExposure = manual?.filmExposure(meter: capture.meter, setup: setup, stock: measured.simulatedStock)
             do {
-                let shot = try await delivery.accept(capture.data, recipe: measured, date: date)
+                let shot = try await delivery.accept(capture.data, recipe: measured, date: date) { [self, measured] in
+                    let reference = await FilmPhotoRenderer.captureReference(capture, recipe: measured, observers: setup.observers)
+                    if generation == session { observer = reference.observer.map { (capture.speedPriority, $0) } }
+                    return reference
+                }
+                #if DEBUG
+                let captureMS = (acquired - pressed) * 1000
+                let stagingMS = (CACurrentMediaTime() - acquired) * 1000
+                let log = Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraCapture")
+                log.debug("capture_ms=\(captureMS, privacy: .public) staging_ms=\(stagingMS, privacy: .public)")
+                #endif
                 if shot.position.frame == RollPosition.length {
-                    show(String(format: AppText.key("camera.rollFinished"), shot.recipe.stock.name,
+                    show(String(format: AppText.key("camera.rollFinished"), shot.recipe.look.name,
                                 shot.position.roll, shot.position.roll + 1))
                 }
             } catch CameraPhotoError.storage {

@@ -1,4 +1,5 @@
 #if os(iOS)
+import OSLog
 import SwiftUI
 import UIKit
 
@@ -71,6 +72,8 @@ final class CameraDelivery {
     private var retryTasks: [Recovery: Task<Void, Never>] = [:]
     @ObservationIgnored private var attempts: [Recovery: Int] = [:]
     @ObservationIgnored private var resolving: Set<UUID> = []
+    @ObservationIgnored private var reviewers: [UUID: Int] = [:]
+    @ObservationIgnored private var deferredRetries: Set<UUID> = []
     private(set) var pending: [CameraShot] = []
     private(set) var ready = false
     private(set) var reserving = false
@@ -82,6 +85,12 @@ final class CameraDelivery {
     @ObservationIgnored private var opening = false
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var worker: Task<Void, Never>?
+    // One RAW measurement may overlap acquisition of the next shot. Count its
+    // durable original against queue capacity, but don't render it yet.
+    private var registration: (id: UUID, task: Task<Void, Never>)?
+    // A confirmed import can generate its small review while the next
+    // full-size print renders. Keep at most one review in flight.
+    private var publication: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var backgroundSession: UUID?
     @ObservationIgnored private var backgroundExpired = false
@@ -95,6 +104,7 @@ final class CameraDelivery {
         self.retryDelays = retryDelays
         self.widgets = widgets
         widgets?.preferences.stockDidChange = { [weak self] in self?.publishPosition() }
+        widgets?.preferences.luts.selectionDidChange = { [weak self] in self?.publishPosition() }
     }
 
     var firstIssue: (shot: CameraShot, issue: Issue)? { unresolved.first }
@@ -130,17 +140,21 @@ final class CameraDelivery {
         canChangeProject && !full &&
             !issues.values.contains(.permission) && !failureCauses.values.contains(.storage)
     }
-    var busy: Bool { activeJob != nil || reserving }
+    var busy: Bool { activeJob != nil || reserving || registration != nil || publication != nil }
     var waitingForStorage: Bool { unwritten != nil }
 
     func position(_ stock: FilmStock) -> RollPosition {
-        RollPosition(exposures: counts[stock.rawValue, default: 0])
+        position(for: .stock(stock))
+    }
+
+    func position(for look: CameraLook) -> RollPosition {
+        RollPosition(exposures: counts[look.id, default: 0])
     }
 
     private func publishPosition() {
         // Until open() succeeds, the empty in-memory ledger isn't evidence of a new roll.
         guard ready, !archiveUnavailable, let widgets else { return }
-        widgets.publish(position: position(widgets.preferences.stock))
+        widgets.publish(position: position(for: widgets.preferences.look))
     }
 
     // A shutter owns the active roll from reservation through staging. Once
@@ -215,7 +229,7 @@ final class CameraDelivery {
     /// Removing a review never touches PhotoKit or reuses a frame number.
     func removeReview(_ photo: CameraAlbumPhoto) async throws {
         guard album.contains(photo) else { return }
-        try await albumReader.remove(photo)
+        try await archive.removeReview(photo)
         album.removeAll { $0.id == photo.id }
     }
 
@@ -223,6 +237,9 @@ final class CameraDelivery {
         foreground = true
         widgets?.foreground = true
         backgroundExpired = false
+        // An expired capture or exposure match may still be finishing when
+        // the app returns. Cover it again if the user immediately locks it.
+        if busy { extendBackgroundTime() }
         guard !opening else { return }
         if !ready {
             opening = true
@@ -262,7 +279,7 @@ final class CameraDelivery {
         foreground = false
         widgets?.foreground = false
         cancelRetries()
-        if !busy { endBackgroundTime() }
+        endBackgroundTimeIfIdle()
     }
 
     func beginCapture() -> Bool {
@@ -293,39 +310,95 @@ final class CameraDelivery {
         // the album versions still to be written by earlier shutter presses.
         let output = recipe.estimatedAlbumBytes(pixels: pixels, sourceBytes: source)
         let outstanding = pending.reduce(Int64.zero) { bytes, shot in
-            if issues[shot.id] == .cleanup || issues[shot.id] == .uncertain { return bytes }
+            // Photos already owns a copy while its local review finishes.
+            if shot.id == publication?.id || issues[shot.id] == .cleanup || issues[shot.id] == .uncertain { return bytes }
             return bytes + (shot.estimatedAlbumBytes ?? 0)
         }
-        return source + output + outstanding + 32 * 1024 * 1024
+        return source + output + outstanding + Int64(recipe.lut?.pixels?.count ?? 0) + 32 * 1024 * 1024
     }
 
     func releaseCapture() {
         reserving = false
-        if worker == nil { endBackgroundTime() }
+        endBackgroundTimeIfIdle()
     }
 
-    /// Called once capture has delivered the complete image.
-    /// Re-enable the shutter after staging, not after expensive rendering or album I/O.
+    /// Returns the durable shot and releases the shutter. Its roll, project
+    /// and look are final. The exposure match may still be pending.
     @discardableResult
-    func accept(_ data: Data, recipe: PhotoRecipe, date: Date) async throws -> CameraShot {
+    func accept(_ data: Data, recipe: PhotoRecipe, date: Date,
+                measure: (@MainActor () async -> CameraCapture.Reference)? = nil) async throws -> CameraShot {
         defer { releaseCapture() }
+        // A high-resolution RAW probe can take longer than the atomic write.
+        // If interrupted mid-probe, replay the durable original at native
+        // exposure without assuming this file matches the previous sensor.
+        var fallback = recipe
+        if measure != nil { fallback.observer = nil }
+        let initial = fallback
+        async let staged = archive.enqueue(data, recipe: initial, date: date)
+        // Start the write immediately, even if a previous probe is still
+        // running. Do not retain a queue of full DNGs or finder buffers.
+        await registration?.task.value
+        let measurement = measure.map { measure in
+            Task {
+                #if DEBUG
+                let start = CACurrentMediaTime()
+                #endif
+                let reference = await measure()
+                #if DEBUG
+                let elapsed = (CACurrentMediaTime() - start) * 1000
+                Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraCapture")
+                    .debug("exposure_match_ms=\(elapsed, privacy: .public)")
+                #endif
+                var registered = recipe
+                registered.finderLight = reference.exposure
+                if reference.observer != recipe.observer { registered.observer = nil }
+                return registered
+            }
+        }
         let shot: CameraShot
         do {
-            shot = try await archive.enqueue(data, recipe: recipe, date: date)
+            shot = try await staged
         } catch CameraPhotoError.capture {
+            measurement?.cancel()
             throw CameraPhotoError.capture
         } catch {
-            unwritten = Unwritten(data: data, recipe: recipe, date: date)
+            let registered = await measurement?.value ?? recipe
+            unwritten = Unwritten(data: data, recipe: registered, date: date)
             schedule(.staging)
             throw CameraPhotoError.storage
         }
         unwritten = nil
         attempts[.staging] = nil
-        counts[recipe.stock.rawValue] = shot.position.exposuresBeforeShot + 1
+        counts[recipe.look.id] = shot.position.exposuresBeforeShot + 1
         publishPosition()
         pending.append(shot)
+        if let measurement {
+            registration = (shot.id, Task { [self] in
+                let registered = await measurement.value
+                await register(registered, for: shot.id)
+            })
+        }
         drain()
         return shot
+    }
+
+    private func register(_ recipe: PhotoRecipe, for id: UUID) async {
+        defer {
+            registration = nil
+            drain()
+            endBackgroundTimeIfIdle()
+        }
+        guard let exposure = recipe.finderLight else { return }
+        do {
+            let registered = try await archive.registerExposure(exposure, observer: recipe.observer, for: id)
+            // Older jobs can leave the queue while the journal is being written.
+            if let index = pending.firstIndex(where: { $0.id == id }) { pending[index] = registered }
+        } catch {
+            // A second enqueue would duplicate a durable original. Render
+            // the native exposure if only the optional amendment failed.
+            Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraExposure")
+                .warning("Could not store the exposure match. Preserving native exposure.")
+        }
     }
 
     func retryStaging() async {
@@ -348,7 +421,29 @@ final class CameraDelivery {
     private func cancelRetries() {
         for task in retryTasks.values { task.cancel() }
         retryTasks.removeAll()
+        deferredRetries.removeAll()
         attempts.removeAll()
+    }
+
+    // Two windows can review the same shot. A timer must not replace its
+    // buttons with a progress indicator between touch-down and touch-up.
+    func beginReview(_ id: UUID) {
+        reviewers[id, default: 0] += 1
+    }
+
+    func endReview(_ id: UUID) {
+        guard let count = reviewers[id] else { return }
+        if count > 1 {
+            reviewers[id] = count - 1
+            return
+        }
+        reviewers[id] = nil
+        guard deferredRetries.remove(id) != nil, issues[id] == .failed else { return }
+        // The delay already elapsed. Return this job to the normal worker
+        // without spending another retry or postponing unrelated photos.
+        issues[id] = nil
+        failureCauses[id] = nil
+        drain()
     }
 
     private func schedule(_ target: Recovery) {
@@ -366,6 +461,10 @@ final class CameraDelivery {
             case .job(let id):
                 // An interrupted Photos write must never enter a timed retry.
                 guard self.issues[id] == .failed || self.issues[id] == .cleanup else { return }
+                if self.issues[id] == .failed, self.reviewers[id] != nil {
+                    self.deferredRetries.insert(id)
+                    return
+                }
                 await self.resolve(id)
             }
         }
@@ -384,6 +483,7 @@ final class CameraDelivery {
         default: return
         }
         retryTasks.removeValue(forKey: .job(id))?.cancel()
+        deferredRetries.remove(id)
         do {
             if action == .resubmit {
                 try await archive.submitting(id, false)
@@ -393,7 +493,7 @@ final class CameraDelivery {
                 try await archive.markDiscarded(id)
             }
             if issue == .cleanup || action == .alreadySaved || action == .discard {
-                await finish(shot)
+                await finish(shot, saved: action == .alreadySaved)
             } else {
                 if action == .originalOnly {
                     let updated = try await archive.keepOriginalOnly(id)
@@ -423,8 +523,17 @@ final class CameraDelivery {
         return stage
     }
 
+    private func awaitingDelivery(_ shot: CameraShot) -> Bool {
+        shot.id != registration?.id && shot.id != publication?.id && issues[shot.id] == nil
+    }
+
     private func deferForPermission() {
-        for job in pending where issues[job.id] == nil { issues[job.id] = .permission }
+        // Never offer to discard a confirmed import or an unfinished recipe.
+        for job in pending where awaitingDelivery(job) { issues[job.id] = .permission }
+    }
+
+    private var nextJob: CameraShot? {
+        pending.first(where: awaitingDelivery)
     }
 
     private func drain() {
@@ -434,15 +543,15 @@ final class CameraDelivery {
             deferForPermission()
             return
         }
-        guard ready, foreground, worker == nil, pending.contains(where: { issues[$0.id] == nil }) else { return }
+        guard ready, foreground, worker == nil, nextJob != nil else { return }
         extendBackgroundTime()
         worker = Task { [self] in
             defer {
                 activeJob = nil
                 worker = nil
-                if !reserving { endBackgroundTime() }
+                endBackgroundTimeIfIdle()
             }
-            while foreground && !Task.isCancelled, let shot = pending.first(where: { issues[$0.id] == nil }) {
+            while foreground && !Task.isCancelled, let shot = nextJob {
                 activeJob = shot.id
                 guard await library.requestAccess() else {
                     deferForPermission()
@@ -453,19 +562,13 @@ final class CameraDelivery {
                 guard foreground && !backgroundExpired else { break }
                 var cause = FailureCause.rendering
                 do {
+                    #if DEBUG
+                    let start = CACurrentMediaTime()
+                    #endif
                     let files = try await processor.render(shot, source: archive.original(shot))
-                    guard !backgroundExpired else { break }
-                    // Stage beside the original. A failed or uncertain save
-                    // must never appear as a completed exposure in the grid.
-                    var reviewFailed = false
-                    if let primary = files.first {
-                        do { try await processor.stageReview(shot, photo: primary) }
-                        catch {
-                            // The full-resolution Photos transaction has priority
-                            // over an optional local review on a full volume.
-                            reviewFailed = true
-                        }
-                    }
+                    // Finish the prior receipt before registering another
+                    // Photos transaction, even when the next render is cached.
+                    await publication?.task.value
                     guard !backgroundExpired else { break }
                     cause = .journal
                     try await archive.submitting(shot.id, true)
@@ -474,6 +577,9 @@ final class CameraDelivery {
                         try await archive.submitting(shot.id, false)
                         break
                     }
+                    #if DEBUG
+                    let submitted = CACurrentMediaTime()
+                    #endif
                     do {
                         cause = .photos
                         try await library.save(files, takenAt: shot.date)
@@ -483,8 +589,29 @@ final class CameraDelivery {
                         cause = .photos
                         throw error
                     }
-                    await finish(shot)
-                    if reviewFailed { captureWarning = "camera.album.reviewFailed" }
+                    #if DEBUG
+                    let confirmed = CACurrentMediaTime()
+                    #endif
+                    // Record success before releasing the writer. Nothing
+                    // after a successful import may retry the Photos call.
+                    do {
+                        try await archive.markDelivered(shot.id)
+                    } catch {
+                        deferCleanup(shot.id)
+                        continue
+                    }
+                    publication = (shot.id, Task { [self] in
+                        await finish(shot, saved: true)
+                        publication = nil
+                        endBackgroundTimeIfIdle()
+                        #if DEBUG
+                        let renderMS = (submitted - start) * 1000
+                        let photosMS = (confirmed - submitted) * 1000
+                        let reviewMS = (CACurrentMediaTime() - confirmed) * 1000
+                        let log = Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraCapture")
+                        log.debug("render_ms=\(renderMS, privacy: .public) photos_ms=\(photosMS, privacy: .public) review_ms=\(reviewMS, privacy: .public)")
+                        #endif
+                    })
                 } catch {
                     // The source and recipe stay on disk. A known failure must
                     // not block later independent jobs or spin in a retry loop.
@@ -501,35 +628,38 @@ final class CameraDelivery {
         }
     }
 
-    private func finish(_ shot: CameraShot) async {
+    private func finish(_ shot: CameraShot, saved: Bool = false) async {
         let id = shot.id
         do {
             let photo = try await archive.finish(shot)
+            if saved, photo == nil { captureWarning = "camera.album.reviewFailed" }
+            if let photo, photo.projectID == currentProject.id, albumRequested, !albumReady {
+                // A listing that began before the atomic rename may omit
+                // this photo. Supersede it with one after publication.
+                albumLoad = nil
+                await loadAlbum()
+            }
+            // Publish the review and clear progress in the same main-actor turn.
+            if let photo, photo.projectID == currentProject.id, albumReady,
+               !album.contains(where: { $0.id == photo.id }) {
+                let index = album.firstIndex { CameraAlbumPhoto.newestFirst(photo, $0) } ?? album.endIndex
+                album.insert(photo, at: index)
+            }
             pending.removeAll { $0.id == id }
             issues[id] = nil
             failureCauses[id] = nil
             attempts[.job(id)] = nil
-            await processor.forget(id)
-            if let photo, photo.projectID == currentProject.id {
-                if albumReady {
-                    if !album.contains(where: { $0.id == photo.id }) {
-                        let index = album.firstIndex { CameraAlbumPhoto.newestFirst(photo, $0) } ?? album.endIndex
-                        album.insert(photo, at: index)
-                    }
-                } else if albumRequested {
-                    // A listing that began before the atomic rename may omit
-                    // this photo. Supersede it with one after publication.
-                    albumLoad = nil
-                    await loadAlbum()
-                }
-            }
         } catch {
             // The user confirmed removal or Photos already succeeded.
             // Retry only local cleanup, never an album submission.
-            issues[id] = .cleanup
-            failureCauses[id] = .journal
-            schedule(.job(id))
+            deferCleanup(id)
         }
+    }
+
+    private func deferCleanup(_ id: UUID) {
+        issues[id] = .cleanup
+        failureCauses[id] = .journal
+        schedule(.job(id))
     }
 
     private func extendBackgroundTime() {
@@ -543,6 +673,12 @@ final class CameraDelivery {
             self.backgroundExpired = true
             self.endBackgroundTime()
         }
+    }
+
+    // The writer can finish ahead of the last review, or a second shutter
+    // may have acquired the same background grant in the meantime.
+    private func endBackgroundTimeIfIdle() {
+        if worker == nil && !busy { endBackgroundTime() }
     }
 
     private func endBackgroundTime() {

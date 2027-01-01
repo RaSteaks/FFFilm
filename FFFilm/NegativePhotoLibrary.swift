@@ -18,8 +18,9 @@ protocol CameraPhotoSaving {
 
 struct NegativePhotoLibrary: NegativePhotoSaving, CameraPhotoSaving {
     func requestAccess() async -> Bool {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        return status == .authorized
+        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        guard status == .notDetermined else { return status == .authorized }
+        return await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized
     }
 
     func save(_ file: URL) async throws {

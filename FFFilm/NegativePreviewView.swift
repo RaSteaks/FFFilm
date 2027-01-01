@@ -663,7 +663,7 @@ private struct NegativeImagePanel: View {
                                fillsViewport: fillsViewport, look: look, strength: strength,
                                monochrome: store.inputType == .monochromeNegative,
                                sceneReferred: !store.showsPositive && store.asset?.filePixels?.isSceneReferred == true,
-                               sourceURL: store.asset?.fileURL,
+                               sourceURL: store.asset?.fileURL, lightSurvey: store.asset?.lightSurvey,
                                sourceAspect: store.asset.map { CGFloat($0.width) / CGFloat($0.height) },
                                sampling: store.sampling || store.focusPoint != nil,
                                point: store.sampling || store.phase == .locking ? store.point : store.focusPoint ?? CGPoint(x: 0.5, y: 0.5),
@@ -710,6 +710,7 @@ private struct NegativeCanvas: UIViewRepresentable {
     let monochrome: Bool
     let sceneReferred: Bool
     let sourceURL: URL?
+    let lightSurvey: FileLightSurvey?
     let sourceAspect: CGFloat?
     let sampling: Bool
     let point: CGPoint
@@ -729,7 +730,8 @@ private struct NegativeCanvas: UIViewRepresentable {
                                 sampling: sampling, point: point, failed: failed)
         } else if let image {
             view.setImage(image, sourceURL: sourceURL, sourceAspect: sourceAspect, look: look,
-                          strength: strength, sceneReferred: sceneReferred,
+                          strength: strength, sceneReferred: sceneReferred, survey: lightSurvey,
+                          base: base, monochrome: monochrome,
                           sampling: sampling, point: point, failed: failed)
         }
     }
@@ -741,6 +743,10 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     let marker = CAShapeLayer()
     let centerDot = CAShapeLayer()
     var selected: ((CGPoint) -> Void)?
+    /// A photo viewer handles taps across the whole viewport, including the black margins.
+    var viewportTapped: (() -> Void)?
+    var zoomChanged: ((Bool) -> Void)?
+    private var isMagnified: Bool { zoomScale > 1.01 }
     /// Reports the bitmap long side the current zoom needs so file previews can re-render sharper.
     var displayNeed: ((CGFloat) -> Void)?
     private var sourceURL: URL?
@@ -801,6 +807,7 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     }
     func setImage(_ image: CGImage, sourceURL: URL?, sourceAspect: CGFloat? = nil,
                   look: CameraFilmLook = .neutral, strength: Double = 1, sceneReferred: Bool = false,
+                  survey: FileLightSurvey? = nil, base: NegativeBase? = nil, monochrome: Bool = false,
                   sampling: Bool, point: CGPoint, failed: (() -> Void)? = nil) {
         // A tagged TIFF still needs its SDR output transform at zero strength.
         if !sceneReferred && (look == .neutral || strength == 0) {
@@ -810,8 +817,10 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
             // File tiers already contain the selected original or calibrated positive.
             // Wrap this tier once and apply only the creative look as its strength changes.
             let aspect = sourceAspect ?? CGFloat(image.width) / CGFloat(image.height)
-            if previousImage !== image || filePreview?.sceneReferred != sceneReferred || filePreview?.sourceAspect != aspect {
-                filePreview = FileFilmPreview(image: image, sceneReferred: sceneReferred, sourceAspect: aspect)
+            if previousImage !== image || filePreview?.sceneReferred != sceneReferred || filePreview?.sourceAspect != aspect ||
+                filePreview?.survey !== survey || filePreview?.base != base || filePreview?.monochrome != monochrome {
+                filePreview = FileFilmPreview(image: image, sceneReferred: sceneReferred, sourceAspect: aspect,
+                                              survey: survey, base: base, monochrome: monochrome)
             }
             if let filePreview {
                 showOnMetal(.file(filePreview), base: nil, look: look, strength: strength, monochrome: false, live: false, failed: failed)
@@ -899,8 +908,11 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImage(); updateMarker(); updateCameraResolution()
-        if !arranging { lastViewport = viewport() }
-        guard !arranging, let displayNeed, fitLongPoints > 0, zoomScale > 1.01 else { return }
+        // Layout temporarily returns to fit before restoring the inspected region.
+        guard !arranging else { return }
+        lastViewport = viewport()
+        zoomChanged?(isMagnified)
+        guard let displayNeed, fitLongPoints > 0, isMagnified else { return }
         // Screen pixels covering the fitted long side at this zoom; more than the current
         // bitmap resolution means the preview is being stretched on screen.
         displayNeed((fitLongPoints * zoomScale * max(1, traitCollection.displayScale)).rounded(.up))
@@ -940,7 +952,7 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
     /// Double-tap is inspection only; it cannot accidentally move focus or the sample point.
     @objc private func doubleTapped(_ gesture: UITapGestureRecognizer) {
         guard imageView.bounds.contains(gesture.location(in: imageView)) else { return }
-        if zoomScale > 1.01 { _ = resetZoom() }
+        if isMagnified { _ = resetZoom() }
         else { zoom(to: gesture.location(in: imageView), scale: 2) }
     }
     private func zoom(to point: CGPoint, scale: CGFloat) {
@@ -959,6 +971,7 @@ final class NegativeZoomView: UIScrollView, UIScrollViewDelegate {
         return true
     }
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+        if let viewportTapped { viewportTapped(); return }
         let p = gesture.location(in: imageView)
         guard imageView.bounds.contains(p), imageView.bounds.width > 0 else { return }
         selected?(CGPoint(x: p.x / imageView.bounds.width, y: p.y / imageView.bounds.height))

@@ -1,15 +1,14 @@
 #if os(iOS)
 import CoreImage
 
-/// A reflection field in linear light or, for layered GOLD, film exposure.
-/// The chooser can reuse the field across stocks with the same film base and
-/// illuminant. Single images and export stripes never retain it between draws.
+/// V1–V3 replay uses the original Core Image kernels and optical scales.
+/// V4 integrates all three bounces in FilmLayers, even in the reduced finder.
 nonisolated struct FilmHalation {
     enum Profile: Hashable {
         case standard, cinema, tungsten, gold200
 
         init(_ recipe: PhotoRecipe) {
-            if recipe.hasLayerExposure {
+            if recipe.hasLegacyGoldLayers {
                 self = .gold200
             } else if recipe.stock == .cine800t {
                 // At 3200 K the daylight films adapt in Pro and 800T does

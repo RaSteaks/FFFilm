@@ -2,6 +2,7 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+import OSLog
 
 /// One journal per application, shared between windows. The counter and its new
 /// pending shot are committed in the same atomic replacement, before rendering.
@@ -52,6 +53,7 @@ actor CameraPhotoArchive {
     private(set) var pendingCleanup = Set<UUID>()
     private var manifest: URL { root.appendingPathComponent("rolls.json") }
     private var recovery: URL { root.appendingPathComponent("rolls-recovery.json") }
+    private static let removedReview = "review-removed"
 
     // Older receipts use delivered- for both saves and unsubmitted removals.
     private func delivered(_ id: UUID) -> URL {
@@ -102,7 +104,7 @@ actor CameraPhotoArchive {
         return next.pending[index]
     }
 
-    func open() throws -> Journal {
+    func open() async throws -> Journal {
         try files.createDirectory(at: root, withIntermediateDirectories: true,
                                   attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         var folder = root
@@ -148,8 +150,9 @@ actor CameraPhotoArchive {
                 restored.pending.removeLast()
                 // No project switch can commit between the reservation and
                 // its atomic source write on this actor.
-                restored.counts[shot.recipe.stock.rawValue] = shot.position.exposuresBeforeShot
+                restored.counts[shot.recipe.look.id] = shot.position.exposuresBeforeShot
                 let directory = original(shot).deletingLastPathComponent()
+                if shot.recipe.lut != nil { try? files.removeItem(at: directory.appending(path: CameraLUT.snapshot)) }
                 if (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
                     try? files.removeItem(at: directory)
                 }
@@ -161,7 +164,7 @@ actor CameraPhotoArchive {
         for shot in restored.pending {
             guard let receipt = receipts[shot.id] else { continue }
             do {
-                try prepareCleanup(shot, receipt: receipt)
+                try await prepareCleanup(shot, receipt: receipt)
             } catch {
                 // Keep the durable decision for a local retry. Photos must not be called again.
                 receipts[shot.id] = nil
@@ -257,7 +260,7 @@ actor CameraPhotoArchive {
             throw CameraPhotoError.capture
         }
         var next = journal
-        let count = next.counts[recipe.stock.rawValue, default: 0]
+        let count = next.counts[recipe.look.id, default: 0]
         let estimate = recipe.estimatedAlbumBytes(pixels: width.int64Value * height.int64Value, sourceBytes: Int64(data.count))
         let shot = CameraShot(id: UUID(), date: date, recipe: recipe, position: RollPosition(exposures: count),
                               estimatedAlbumBytes: estimate, projectID: next.currentProject.id)
@@ -265,10 +268,17 @@ actor CameraPhotoArchive {
         let previous = journal
         next.staging = shot.id
         next.pending.append(shot)
-        next.counts[recipe.stock.rawValue] = count + 1
+        next.counts[recipe.look.id] = count + 1
         do {
             try commit(next)
             try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // The original's atomic rename commits the job. Snapshot the LUT
+            // first so removing or renaming a style cannot alter a pending shot.
+            if let lut = recipe.lut {
+                guard let pixels = lut.pixels else { throw CameraPhotoError.processing }
+                try pixels.write(to: target.deletingLastPathComponent().appending(path: CameraLUT.snapshot),
+                                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
             try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             // Subsequent operations persist the cleared flag. If the app is
             // killed before then, open() sees the completed source and keeps it.
@@ -281,6 +291,16 @@ actor CameraPhotoArchive {
             try? files.removeItem(at: target.deletingLastPathComponent())
             throw error
         }
+    }
+
+    /// The original is already durable. Only amend its exposure, using the
+    /// latest journal in case an older Photos transaction finished meanwhile.
+    func registerExposure(_ exposure: CameraExposureReference, observer: CameraObserver?, for id: UUID) throws -> CameraShot {
+        guard let index = journal.pending.firstIndex(where: { $0.id == id }) else { throw CameraPhotoError.original }
+        var next = journal
+        next.pending[index].registerExposure(exposure, observer: observer)
+        try commit(next)
+        return next.pending[index]
     }
 
     /// Photos and local storage cannot participate in a common transaction.
@@ -297,6 +317,24 @@ actor CameraPhotoArchive {
         try recordReceipt(discarded(id), for: id)
     }
 
+    func markDelivered(_ id: UUID) throws {
+        try recordReceipt(delivered(id), for: id)
+    }
+
+    func removeReview(_ photo: CameraAlbumPhoto) throws {
+        // The JPEG can be visible before the journal commit succeeds. Record a
+        // deletion in that receipt first, so retries and relaunches won't rebuild it.
+        if journal.pending.contains(where: { $0.id == photo.id }) {
+            try Data().write(to: delivered(photo.id).appending(path: Self.removedReview), options: .atomic)
+        }
+        let file = photo.url(in: root)
+        if case .lut = photo.look {
+            do { try files.removeItem(at: CameraAlbumPhoto.labelFile(file)) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { /* Already absent. */ }
+        }
+        try files.removeItem(at: file)
+    }
+
     private func recordReceipt(_ receipt: URL, for id: UUID) throws {
         guard !files.fileExists(atPath: receipt.path) else { return }
         let source = root.appendingPathComponent(id.uuidString, isDirectory: true)
@@ -309,13 +347,16 @@ actor CameraPhotoArchive {
     }
 
     @discardableResult
-    func finish(_ shot: CameraShot) throws -> CameraAlbumPhoto? {
+    func finish(_ shot: CameraShot) async throws -> CameraAlbumPhoto? {
         let id = shot.id
         let discard = discarded(id)
         let receipt = files.fileExists(atPath: discard.path) ? discard : delivered(id)
         if journal.pending.contains(where: { $0.id == id }) {
             try recordReceipt(receipt, for: id)
-            try prepareCleanup(shot, receipt: receipt)
+            // Persist the acknowledgement before ImageIO work. A relaunch
+            // during review generation resumes cleanup, never a Photos write.
+            try await prepareCleanup(shot, receipt: receipt)
+            // Other shutters may have committed while building this review.
             var next = journal
             next.pending.removeAll { $0.id == id }
             next.submitted.remove(id)
@@ -329,7 +370,7 @@ actor CameraPhotoArchive {
         return files.fileExists(atPath: photo.url(in: root).path) ? photo : nil
     }
 
-    private func prepareCleanup(_ shot: CameraShot, receipt: URL) throws {
+    private func prepareCleanup(_ shot: CameraShot, receipt: URL) async throws {
         if receipt.lastPathComponent.hasPrefix("discarded-") || !journal.submitted.contains(shot.id) {
             // On a full volume, free the original and renditions before the
             // atomic journal rewrite. Keep the empty receipt until it commits.
@@ -338,12 +379,38 @@ actor CameraPhotoArchive {
             }
             return
         }
+        guard !files.fileExists(atPath: receipt.appending(path: Self.removedReview).path) else { return }
         let source = CameraAlbumPhoto.staged(in: receipt, originalOnly: shot.originalOnly == true)
-        // Legacy jobs and a second cleanup after a successful rename have
-        // nothing to publish. The receipt still prevents another submission.
-        guard files.fileExists(atPath: source.path) else { return }
         let target = CameraAlbumPhoto(shot).url(in: root)
+        if !files.fileExists(atPath: source.path) {
+            // An earlier cleanup may already have published the review. Older
+            // versions also staged it before submitting to Photos.
+            guard !files.fileExists(atPath: target.path) else { return }
+            let primary: URL
+            if shot.originalOnly == true {
+                primary = receipt.appending(path: shot.recipe.signal.originalName)
+            } else if let framed = CameraPrintSet.read(in: receipt)?.prints.first {
+                primary = receipt.appending(path: shot.printName).appendingPathExtension(framed.format.rawValue)
+            } else {
+                // A receipt from before the print inventory can still finish.
+                let print = receipt.appending(path: shot.printName)
+                let heic = print.appendingPathExtension("heic")
+                primary = files.fileExists(atPath: heic.path) ? heic : print.appendingPathExtension("jpg")
+            }
+            guard files.fileExists(atPath: primary.path) else { return }
+            do {
+                try await CameraAlbumPhoto.stage(from: primary, to: source)
+            } catch {
+                // Photos already has the full-resolution file. A missing
+                // optional review is reported by delivery, never resubmitted.
+                return
+            }
+        }
         try files.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let lut = shot.recipe.sceneLUT {
+            try Data(lut.name.utf8).write(to: CameraAlbumPhoto.labelFile(target),
+                                         options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
         try files.moveItem(at: source, to: target)
     }
 
@@ -358,33 +425,85 @@ actor CameraPhotoArchive {
     }
 }
 
+/// A shot directory has one immutable original and one frozen recipe. Only
+/// publish this inventory after every requested encoder has finished. Files
+/// left by an interrupted encode alone are never evidence of a complete set.
+nonisolated private struct CameraPrintSet: Codable {
+    static let filename = "prints-v1.json"
+
+    struct Print: Codable {
+        enum Format: String, Codable { case heic, jpg }
+        let format: Format
+        let bytes: Int
+
+        init(_ url: URL) throws {
+            guard let format = Format(rawValue: url.pathExtension),
+                  let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes > 0
+            else { throw CameraPhotoError.processing }
+            self.format = format
+            self.bytes = bytes
+        }
+    }
+
+    let prints: [Print]
+
+    static func read(in folder: URL) -> Self? {
+        // An absent or damaged inventory is a cache miss. It must not make
+        // the roll journal or its original unreadable.
+        guard let data = try? Data(contentsOf: folder.appending(path: filename)) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    func files(for shot: CameraShot, source: URL) -> [URL]? {
+        guard prints.count == (shot.recipe.savePlain ? 2 : 1) else { return nil }
+        let folder = source.deletingLastPathComponent()
+        var files: [URL] = []
+        for (index, print) in prints.enumerated() {
+            // Derive paths from the shot, never from a stored URL. A stale
+            // HEIF fragment cannot take the place of the JPEG fallback.
+            let name = shot.printName + (index == 0 ? "" : "-plain")
+            let file = folder.appending(path: name).appendingPathExtension(print.format.rawValue)
+            guard print.bytes > 0,
+                  (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == print.bytes,
+                  let image = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) > 0
+            else { return nil }
+            files.append(file)
+        }
+        if shot.recipe.saveOriginal { files.append(source) }
+        return files
+    }
+}
+
 /// Slow Core Image work does not occupy the journal actor or the main thread.
 actor CameraPhotoProcessor {
     private let renderer = FilmPhotoRenderer()
-    private var prepared: [UUID: [URL]] = [:]
 
     func render(_ shot: CameraShot, source: URL) throws -> [URL] {
-        // A prior album failure may have cached the original set of files.
-        // Bypass both that cache and the renderer for original-only recovery.
-        if shot.originalOnly == true {
+        if shot.originalOnly == true || shot.recipe.saveOriginal {
             guard FileManager.default.isReadableFile(atPath: source.path) else { throw CameraPhotoError.original }
-            return [source]
         }
-        // Only cache the URLs of a complete render. After a relaunch partial
-        // files are never trusted. A transient PhotoKit error can reuse the
-        // same bytes without running a second full-resolution render.
-        if let files = prepared[shot.id], files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) {
-            return files
+        if shot.originalOnly == true { return [source] }
+        let folder = source.deletingLastPathComponent()
+        let marker = folder.appending(path: CameraPrintSet.filename)
+        if let saved = CameraPrintSet.read(in: folder) {
+            if let files = saved.files(for: shot, source: source) { return files }
+            // Invalidate before overwriting any output, including on a
+            // second interruption while rebuilding a truncated pair.
+            try FileManager.default.removeItem(at: marker)
         }
         let files = try autoreleasepool { try renderer.render(shot: shot, source: source) }
-        prepared[shot.id] = files
+        do {
+            let prints = try files.prefix(shot.recipe.savePlain ? 2 : 1).map(CameraPrintSet.Print.init)
+            let data = try JSONEncoder().encode(CameraPrintSet(prints: prints))
+            try data.write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            // Caching is optional. A full volume must not block the current
+            // Photos request when the complete outputs already exist.
+            Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraCapture")
+                .warning("Could not cache completed prints. A retry will render them again.")
+        }
         return files
-    }
-
-    func forget(_ id: UUID) { prepared[id] = nil }
-
-    func stageReview(_ shot: CameraShot, photo: URL) throws {
-        try autoreleasepool { try CameraAlbumPhoto.stage(from: photo, originalOnly: shot.originalOnly == true) }
     }
 
     /// The photo as it will appear in the album, small enough for a list.
@@ -406,6 +525,11 @@ actor CameraPhotoProcessor {
                 }
                 return preview
             }
+            // An uncertain Photos import already has the exact bytes the
+            // user needs to identify, including the original grain and rails.
+            if let saved = CameraPrintSet.read(in: source.deletingLastPathComponent()),
+               let print = saved.files(for: shot, source: source)?.first,
+               let preview = CameraColor.thumbnail(print, longEdge: 720) { return preview }
             return try renderer.preview(shot: shot, source: source, longEdge: 720)
         }
     }

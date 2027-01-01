@@ -1,7 +1,7 @@
 #if os(iOS)
 import CoreImage
 import ImageIO
-import OSLog
+import os
 import simd
 import UIKit
 
@@ -82,14 +82,18 @@ nonisolated struct FinderLoad {
 /// Preview backpressure and reduced resolution must never affect a committed photo.
 nonisolated final class FilmPhotoRenderer {
     private let border = FilmBorder()
+    // An archived shot can share the library's table ID but require the
+    // pre-migration lookup kernel. Keep that distinction on queue reuse.
+    private var filterCube: (id: UUID, input: CameraLUT.Input?, profile: CameraLUT.Profile?, cube: FilmCube)?
     // CIFilter is mutable. Keep only the last scale pair on this renderer's
     // serial queue, never in the shared stock library.
     private var bicubic: (sx: CGFloat, sy: CGFloat, filter: CIFilter)?
 
     // Only the finder needs the bracketed chart. Both charts cover the
     // whole illuminant range so moving AWB doesn't cause GPU readbacks.
-    private var scanChart: (stock: FilmStock, process: PhotoRecipe.Process, pro: PhotoRecipe.Pro, samples: [SIMD4<Float>])?
-    private var grayChart: (stock: FilmStock, process: PhotoRecipe.Process, filter: FilmFilter?, tint: Int,
+    private var scanChart: (stock: FilmStock, process: PhotoRecipe.Process, registered: Bool,
+                            pro: PhotoRecipe.Pro, samples: [SIMD4<Float>])?
+    private var grayChart: (stock: FilmStock, process: PhotoRecipe.Process, registered: Bool, filter: FilmFilter?, tint: Int,
                             columns: Int, samples: [SIMD4<Float>])?
 
     private struct GrainKey: Equatable {
@@ -115,10 +119,10 @@ nonisolated final class FilmPhotoRenderer {
     private func grainField(recipe: PhotoRecipe, quality: FinderQuality, gate: CGRect, aspect: CGFloat,
                             extent: CGRect) throws -> CIImage {
         let key = GrainKey(stock: recipe.stock, process: recipe.process, seed: recipe.seed, gate: gate,
-                           aspect: aspect, extent: extent, minimum: recipe.process != .densityGrain && quality == .minimum)
+                           aspect: aspect, extent: extent, minimum: !recipe.process.usesDensityGrain && quality == .minimum)
         if let grainPattern, grainPattern.key == key { return grainPattern.field }
         let field: CIImage
-        if recipe.process == .densityGrain {
+        if recipe.process.usesDensityGrain {
             field = try GrainField.shared.get().noise(stock: recipe.stock, seed: recipe.seed,
                                                       gate: gate, aspect: aspect, extent: extent)
         } else {
@@ -160,7 +164,7 @@ nonisolated final class FilmPhotoRenderer {
 
     func image(_ input: CIImage, recipe: PhotoRecipe, quality: FinderQuality) throws -> CIImage {
         let source = try framedLight(input, recipe: recipe, longEdge: quality.longEdge)
-        return try develop(appleLight: source, recipe: recipe, quality: quality, frameSize: source.extent.size,
+        return try develop(filmLight: source, recipe: recipe, quality: quality, frameSize: source.extent.size,
                            clippedHighlights: recipe.signal == .photo)
     }
 
@@ -175,7 +179,7 @@ nonisolated final class FilmPhotoRenderer {
         let source = try framedLight(input, recipe: recipe, longEdge: quality.longEdge, crop: field)
         // Grain and halation are measured against the visible film aperture.
         let aperture = recipe.aspect.crop(in: source.extent.size, portrait: recipe.portrait)
-        return try develop(appleLight: source, recipe: recipe, quality: quality, frameSize: aperture.size,
+        return try develop(filmLight: source, recipe: recipe, quality: quality, frameSize: aperture.size,
                            clippedHighlights: recipe.signal == .photo, gateOrigin: aperture.origin)
     }
 
@@ -194,7 +198,7 @@ nonisolated final class FilmPhotoRenderer {
             source = source.transformed(by: .init(translationX: -gate.minX, y: -gate.minY))
         }
         if recipe.mirror { source = source.oriented(.upMirrored) }
-        let light = CameraColor.appleLight(source, signal: recipe.signal)
+        let light = CameraColor.filmInput(source, recipe: recipe)
         guard let longEdge, max(crop.width, crop.height) > longEdge else { return light }
         let scale = longEdge / max(crop.width, crop.height)
         let target = CGRect(x: 0, y: 0, width: max(1, (crop.width * scale).rounded()),
@@ -247,21 +251,26 @@ nonisolated final class FilmPhotoRenderer {
             .transformed(by: .init(scaleX: 2 * sx, y: 2 * sy), highQualityDownsample: true).cropped(to: target)
     }
 
-    /// All callers supply signed linear Apple Gamut scaled by 1/12.
+    /// Input is CameraColor.filmInput, resolved once before downsampling.
     /// Full frame size keeps the optical scale stable for striped file exports.
-    func develop(appleLight source: CIImage, recipe: PhotoRecipe, quality: FinderQuality, frameSize: CGSize,
+    func develop(filmLight source: CIImage, recipe: PhotoRecipe, quality: FinderQuality, frameSize: CGSize,
                  clippedHighlights: Bool, contextSpace: CGColorSpace = CameraColor.working,
                  gateOrigin: CGPoint = .zero, sourceAspect: CGFloat? = nil,
                  comparison: ((CIImage) -> FilmHalation)? = nil) throws -> CIImage {
+        // Crop, camera colour management, tint and lens filters are shared.
+        // A user LUT owns the entire look, including the display transform.
+        // Branch before touching the emulsion, grain or viewing resources.
+        if let lut = recipe.sceneLUT {
+            return try filtered(CameraColor.adaptedLight(source, recipe: recipe), with: lut)
+        }
         let response = try FilmStockResponse.response(for: recipe)
         let shortSide = min(frameSize.width, frameSize.height)
         let noise = try grainField(recipe: recipe, quality: quality,
                                    gate: CGRect(origin: gateOrigin, size: frameSize),
                                    aspect: sourceAspect ?? recipe.aspect.ratio(portrait: recipe.portrait),
                                    extent: source.extent)
-        // Both film paths see the glass before any layer exposure or halation.
-        let light = CameraColor.adaptedLight(source, recipe: recipe)
         func logExposure() -> CIImage {
+            let light = CameraColor.adaptedLight(source, recipe: recipe)
             // Project signed RGB onto Y before the bounded highlight blends.
             let silver = recipe.stock == .triX400 && recipe.process != .original
             let incident = silver ? CameraColor.silverLight(light) : light
@@ -272,24 +281,26 @@ nonisolated final class FilmPhotoRenderer {
             return CameraColor.logCoordinates(silver ? CameraColor.silverLight(exposed) : exposed,
                                               contextSpace: contextSpace)
         }
-        let coordinates: CIImage
-        switch response.development {
-        case .negative(let film):
-            // The chooser's shared field is in linear Apple Gamut. A stock's
-            // spectral layer exposures need their own light transport.
-            let layers = try film.layerExposure(light, contextSpace: contextSpace)
+        func legacyReflection(_ layers: CIImage, white: SIMD3<Float>) -> CIImage {
             let profile = FilmHalation.Profile(recipe)
-            let exposure: CIImage
             // Even the widest bounce is too small to reach another pixel.
             // Downsampling a tiny image would instead invent a broad halo.
-            if profile.firstBounce(shortSide: shortSide) * sqrt(3) < 0.25 {
-                exposure = layers
-            } else {
-                let reflection = FilmHalation(light: layers, profile: profile, shortSide: shortSide,
-                                              quality: quality, clippedHighlights: clippedHighlights,
-                                              diffuseWhite: film.diffuseWhite)
-                exposure = reflection.exposure(for: recipe.stock)
-            }
+            guard profile.firstBounce(shortSide: shortSide) * sqrt(3) >= 0.25 else { return layers }
+            return FilmHalation(light: layers, profile: profile, shortSide: shortSide,
+                                quality: quality, clippedHighlights: clippedHighlights,
+                                diffuseWhite: white).exposure(for: recipe.stock)
+        }
+        let coordinates: CIImage
+        switch response.development {
+        case .spectral(let film):
+            let layers = try film.exposeScene(source, recipe: recipe, gate: CGRect(origin: gateOrigin, size: frameSize))
+            let exposure = try film.reflected(layers, stock: recipe.stock, shortSide: shortSide,
+                                                quality: quality, clipped: clippedHighlights)
+            coordinates = try film.develop(exposure, shortSide: shortSide, quality: quality, contextSpace: contextSpace)
+        case .negative(let film):
+            let light = CameraColor.adaptedLight(source, recipe: recipe)
+            let layers = try film.layerExposure(light, contextSpace: contextSpace)
+            let exposure = legacyReflection(layers, white: film.diffuseWhite)
             let dyes = film.develop(exposure, shortSide: shortSide, quality: quality, contextSpace: contextSpace)
             coordinates = recipe.process == .layered ? film.grained(dyes, field: noise, contextSpace: contextSpace) : dyes
         case .density(let transform):
@@ -310,66 +321,97 @@ nonisolated final class FilmPhotoRenderer {
             } else {
                 dyes = coordinates
             }
-            printImage = try response.encodedPrint(dyes, contextSpace: contextSpace)
-                .applyingFilter("CISRGBToneCurveToLinear").cropped(to: source.extent)
+            printImage = try response.linearPrint(dyes, contextSpace: contextSpace).cropped(to: source.extent)
         }
-        guard let pro = recipe.pro, pro.autoCorrectScan, recipe.stock.balanceKelvin != nil else { return printImage }
-        let samples = try scanSamples(recipe: recipe, pro: pro, response: response)
-        return CameraColor.correctedScan(printImage, samples: samples, kelvin: recipe.whiteBalanceKelvin)
+        var result = printImage
+        if let pro = recipe.pro, pro.autoCorrectScan, recipe.stock.balanceKelvin != nil {
+            let samples = try scanSamples(recipe: recipe, pro: pro, response: response)
+            result = CameraColor.correctedScan(printImage, samples: samples, recipe: recipe)
+        }
+        return try finishPrint(result, recipe: recipe, contextSpace: contextSpace)
+    }
+
+    /// Only simulated stocks reach this stage. The LUT branches below are
+    /// strictly for reproducing shots made with older print-filter recipes.
+    func finishPrint(_ print: CIImage, recipe: PhotoRecipe, contextSpace: CGColorSpace = CameraColor.working) throws -> CIImage {
+        if let lut = recipe.lut, lut.profile == .printLogToRec709 || lut.profile == .appleLogToAppleLog {
+            let graded = try filtered(print, with: lut)
+            if lut.profile == .printLogToRec709 { return graded }
+            // A creative look can tone a silver print or raise it above white.
+            // Only the ungraded silver axis qualifies for the 1D shortcut.
+            return try FilmLayers.displayLight(graded, silver: false, contextSpace: contextSpace)
+        }
+        var viewed = print
+        if recipe.process == .spectral {
+            viewed = try FilmLayers.displayLight(print, silver: recipe.stock == .triX400, contextSpace: contextSpace)
+        }
+        guard let archived = recipe.lut else { return viewed }
+        return try filtered(viewed, with: archived)
+    }
+
+    private func filtered(_ image: CIImage, with lut: CameraLUT) throws -> CIImage {
+        if filterCube?.id != lut.id || filterCube?.input != lut.conversion?.input || filterCube?.profile != lut.profile {
+            filterCube = (lut.id, lut.conversion?.input, lut.profile, try lut.cube())
+        }
+        guard let filterCube else { throw CameraPhotoError.processing }
+        return try lut.apply(image, cube: filterCube.cube)
     }
 
     private func scanSamples(recipe: PhotoRecipe, pro: PhotoRecipe.Pro, response: FilmStockResponse) throws -> [SIMD4<Float>] {
         if let scanChart, scanChart.stock == recipe.stock, scanChart.process == recipe.process,
-           scanChart.pro == pro { return scanChart.samples }
+           scanChart.registered == recipe.usesDataSheet, scanChart.pro == pro { return scanChart.samples }
         let samples = try printReferences(CameraColor.scanReferences(recipe), recipe: recipe, response: response)
-        scanChart = (recipe.stock, recipe.process, pro, samples)
+        scanChart = (recipe.stock, recipe.process, recipe.usesDataSheet, pro, samples)
         return samples
     }
 
     /// Scene stops above a neutral card required for 18% linear print Y.
     /// Invert the curve because print brightness varies nonlinearly with
     /// exposure. The stock's box speed doesn't set the sensor gain.
-    func middleGrayOffset(recipe: PhotoRecipe) throws -> Float {
+    func middleGrayOffset(recipe: PhotoRecipe, duv: Float? = nil) throws -> Float {
         let loss = Float(recipe.pro?.filter.stopLoss ?? 0) + Float(recipe.pro?.nd.rawValue ?? 0)
-        let response = try FilmStockResponse.response(for: recipe)
-        // Six stops above 18% is 11.52, near the lookup ceiling of 12.
+        // An arbitrary output LUT cannot define the camera exposure target.
+        // Meter the scene at 18% with only the photographer's optical losses.
+        if recipe.sceneLUT != nil { return loss + Float(recipe.filmExposure?.opticalLoss ?? 0) }
+        // Bracket as far as the old tables' exposure ceiling (11.52 at +6).
         // A strong colour cast plus scan correction can need more than +3.
         let steps = -24...48
         let filter = recipe.pro?.filter
         if grayChart?.stock != recipe.stock || grayChart?.process != recipe.process ||
-            grayChart?.filter != filter || grayChart?.tint != recipe.tint {
+            grayChart?.registered != recipe.usesDataSheet || grayChart?.filter != filter || grayChart?.tint != recipe.tint {
             // Shift the bracket by the glass loss. This cancels ND
             // in the chart, so ND does not need its own cache entry.
             // A nil filter (Auto) and clear glass (Pro) differ in colour balance.
             let stops = steps.map { loss + Float($0) / 8 }
             let cards = CameraColor.scanReferences(recipe, stops: stops, tint: recipe.tint)
-            let samples = try printReferences(cards, recipe: recipe, response: response)
-            grayChart = (recipe.stock, recipe.process, filter, recipe.tint, Int(cards.extent.width), samples)
+            let samples = try printReferences(cards, recipe: recipe, response: FilmStockResponse.response(for: recipe))
+            grayChart = (recipe.stock, recipe.process, recipe.usesDataSheet, filter, recipe.tint, Int(cards.extent.width), samples)
         }
-        guard let grayChart else { return loss }
+        // Apply the independent optical and reciprocity losses after chart
+        // calibration. Reusing the chart avoids a readback on every Av/Tv step.
+        let totalLoss = loss + Float(recipe.filmExposure?.loss ?? 0)
+        guard let grayChart else { return totalLoss }
         let kelvin = recipe.whiteBalanceKelvin
-        let position = CameraColor.scanPosition(kelvin, columns: grayChart.columns,
-                                                firstColumn: grayChart.columns == 1 ? 0 : 1)
+        let position = CameraColor.ScanPosition(kelvin, duv: duv ?? recipe.illuminantOffset,
+                                                columns: grayChart.columns, first: grayChart.columns == 1 ? 0 : 1)
         var gain = SIMD4<Float>(repeating: 1)
         if let pro = recipe.pro, pro.autoCorrectScan, recipe.stock.balanceKelvin != nil {
-            let samples = try scanSamples(recipe: recipe, pro: pro, response: response)
-            gain = CameraColor.scanGain(samples: samples, kelvin: kelvin)
+            let samples = try scanSamples(recipe: recipe, pro: pro, response: FilmStockResponse.response(for: recipe))
+            gain = CameraColor.scanGain(samples: samples, recipe: recipe)
         }
         let luminance = SIMD4(SIMD3<Float>(CameraColor.rec2020ToXYZ.transpose[1]), 0) * gain
         var previous: Float = 0
         for (row, step) in steps.enumerated() {
             let base = row * grayChart.columns
-            let start = grayChart.samples[base + position.lower]
-            let end = grayChart.samples[base + position.upper]
-            let y = simd_dot(start + (end - start) * position.fraction, luminance)
+            let y = simd_dot(position.sample(grayChart.samples, base: base), luminance)
             if row > 0, previous < 0.18, y >= 0.18 {
                 let fraction = (0.18 - previous) / (y - previous)
-                return loss + (Float(step - 1) + fraction) / 8
+                return totalLoss + (Float(step - 1) + fraction) / 8
             }
             previous = y
         }
         // Never extrapolate a flat or clipped print beyond the bracket.
-        return loss
+        return totalLoss
     }
 
     /// Print uniform patches without grain or spatial effects. Resolve the
@@ -377,6 +419,9 @@ nonisolated final class FilmPhotoRenderer {
     private func printReferences(_ cards: CIImage, recipe: PhotoRecipe, response: FilmStockResponse) throws -> [SIMD4<Float>] {
         let coordinates: CIImage
         switch response.development {
+        case .spectral(let film):
+            let layers = try film.layerExposure(cards)
+            coordinates = try film.develop(layers, shortSide: 1, quality: .minimum, contextSpace: CameraColor.working)
         case .negative(let film):
             let layers = try film.layerExposure(cards, contextSpace: CameraColor.working)
             coordinates = film.develop(layers, shortSide: 1, quality: .minimum, contextSpace: CameraColor.working)
@@ -386,7 +431,7 @@ nonisolated final class FilmPhotoRenderer {
         case .combined:
             coordinates = CameraColor.logCoordinates(cards)
         }
-        let image = try response.encodedPrint(coordinates).applyingFilter("CISRGBToneCurveToLinear")
+        let image = try response.linearPrint(coordinates, contextSpace: CameraColor.working)
         let columns = Int(cards.extent.width)
         var samples = [SIMD4<Float>](repeating: .zero, count: columns * Int(cards.extent.height))
         // A failed warm-up must not cache a zero-filled chart for every
@@ -401,9 +446,10 @@ nonisolated final class FilmPhotoRenderer {
 
     func frame(_ photo: CIImage, stock: FilmStock, position: RollPosition, portrait: Bool,
                edgePosition: FilmEdgePosition = .automatic, edgeWidth: FilmEdgeWidth = .slim,
-               process: PhotoRecipe.Process = .densityGrain) throws -> CIImage {
+               process: PhotoRecipe.Process = .spectral, lut: CameraLUT? = nil) throws -> CIImage {
         try border.adding(to: photo, stock: stock, frame: position.frame, portrait: portrait,
-                          edgePosition: edgePosition, edgeWidth: edgeWidth, process: process)
+                          edgePosition: edgePosition, edgeWidth: edgeWidth, process: process,
+                          lut: FilmBorder.LUTMark(lut, position: position))
     }
 
     private static let log = Logger(subsystem: "com.rasteaks.FFFilm", category: "CameraExposure")
@@ -419,9 +465,41 @@ nonisolated final class FilmPhotoRenderer {
         }
     }
 
+    @concurrent static func captureReference(_ capture: CameraCapture, recipe: PhotoRecipe,
+                                              observers: [CameraObserver.Entry] = []) async
+        -> CameraCapture.Reference {
+        guard recipe.signal.isRAW else {
+            guard let finder = capture.finder else { return (nil, nil) }
+            return (await finderReference(finder, recipe: recipe), nil)
+        }
+        guard let filter = CIRAWFilter(imageData: capture.data, identifierHint: nil) else { return (nil, nil) }
+        let observer = observers.first {
+            $0.capture.speed == capture.speedPriority && $0.capture.matches(filter)
+        }.map { CameraObserver(id: $0.id, stocks: $0.stocks) }
+        // Even without a qualified video frame, keep the native file scale
+        // on a linear decode. A failed match cannot re-enable shadow bias.
+        let native = CameraExposureReference(linearEV: filter.baselineExposure + filter.exposure)
+        // Resolve a RAW pair once, off the camera and main queues. The
+        // journal then replays the same scale for review, retries and export,
+        // even if the next shot has refined the live preview response.
+        do {
+            guard let finder = capture.finder,
+                  let raw = CameraColor.rawLight(filter, sampleLongEdge: 512, linearEV: 0),
+                  let match = try CameraExposureReference.measure(finder: finder, raw: raw, recipe: recipe,
+                      context: photoContext, capture: capture)
+            else { return (native, observer) }
+            if let response = match.response { capture.calibrated?(response) }
+            return (match.exposure, observer)
+        } catch {
+            log.warning("RAW registration unavailable. Preserving native exposure.")
+            return (native, observer)
+        }
+    }
+
     private func stillSource(_ url: URL, recipe: PhotoRecipe) throws -> CIImage {
-        guard let input = CameraColor.source(url, signal: recipe.signal) else { throw CameraPhotoError.original }
-        guard let finder = recipe.finderLight, !recipe.signal.isVideo,
+        let ev = recipe.finderLight?.linearEV
+        guard let input = CameraColor.source(url, signal: recipe.signal, linearEV: ev) else { throw CameraPhotoError.original }
+        guard ev == nil, let finder = recipe.finderLight, !recipe.signal.isVideo,
               let probe = CameraColor.source(url, signal: recipe.signal, sampleLongEdge: 512) else { return input }
         do {
             let still = try CameraExposureReference(image: probe, recipe: recipe, context: Self.photoContext)
@@ -432,18 +510,27 @@ nonisolated final class FilmPhotoRenderer {
         }
     }
 
+    private func stagedRecipe(_ shot: CameraShot, source: URL) throws -> PhotoRecipe {
+        var recipe = shot.recipe
+        if let lut = recipe.lut, lut.pixels == nil {
+            recipe.lut = try lut.loaded(from: source.deletingLastPathComponent().appending(path: CameraLUT.snapshot))
+        }
+        return recipe
+    }
+
     /// Identifies a stored photo. Same crop, look and edge as its final version.
     func preview(shot: CameraShot, source url: URL, longEdge: CGFloat) throws -> CGImage {
-        let input = try stillSource(url, recipe: shot.recipe)
-        let source = try framedLight(input, recipe: shot.recipe, longEdge: longEdge)
-        let photo = try develop(appleLight: source, recipe: shot.recipe, quality: .reduced, frameSize: source.extent.size,
-                                clippedHighlights: shot.recipe.signal == .photo)
+        let recipe = try stagedRecipe(shot, source: url)
+        let input = try stillSource(url, recipe: recipe)
+        let source = try framedLight(input, recipe: recipe, longEdge: longEdge)
+        let photo = try develop(filmLight: source, recipe: recipe, quality: .reduced, frameSize: source.extent.size,
+                                clippedHighlights: recipe.signal == .photo)
         // Decoding and LUT setup can outlive the review row. Avoid drawing
         // and reading back its rails once the row has disappeared.
         try Task.checkCancellation()
         let framed = try frame(photo, stock: shot.recipe.stock, position: shot.position,
                                portrait: shot.recipe.portrait, edgePosition: shot.recipe.edgePosition,
-                               edgeWidth: shot.recipe.edgeWidth, process: shot.recipe.process)
+                               edgeWidth: shot.recipe.edgeWidth, process: shot.recipe.process, lut: recipe.sceneLUT)
         try Task.checkCancellation()
         guard let bitmap = Self.photoContext.createCGImage(framed, from: framed.extent, format: .RGBA8,
                                                            colorSpace: CameraColor.display) else {
@@ -452,16 +539,30 @@ nonisolated final class FilmPhotoRenderer {
         return bitmap
     }
 
-    private static let photoContext = CIContext(options: [.workingColorSpace: CameraColor.working,
-                                                         .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false,
-                                                         .memoryTarget: 128])
+    private static func makePhotoContext(memoryMB: Int) -> CIContext {
+        CIContext(options: [.workingColorSpace: CameraColor.working, .workingFormat: CIFormat.RGBAh,
+                            .cacheIntermediates: false, .memoryTarget: memoryMB])
+    }
+
+    private static let photoContext = makePhotoContext(memoryMB: 128)
+    private static let largePrintContext = makePhotoContext(memoryMB: 448)
+
+    private static func encodingContext(for size: CGSize) -> CIContext {
+        // At 48 MP the rails can take an 8064-pixel sensor past 8192.
+        // Larger tiles avoid re-evaluating the RAW and diffusion graph for
+        // overlapping regions. Keep the small budget on constrained devices.
+        guard max(size.width, size.height) > 8192 else { return photoContext }
+        #if !targetEnvironment(simulator)
+        guard os_proc_available_memory() >= 2 * 1024 * 1024 * 1024 else { return photoContext }
+        #endif
+        return largePrintContext
+    }
 
     /// Only rendered copies get the crop, look and upright orientation. Hand the
     /// original file to PhotoKit unchanged, including its capture metadata.
     func render(shot: CameraShot, source url: URL) throws -> [URL] {
-        let context = Self.photoContext
         let folder = url.deletingLastPathComponent()
-        let recipe = shot.recipe
+        let recipe = try stagedRecipe(shot, source: url)
         let input = try stillSource(url, recipe: recipe)
         let photo = try image(input, recipe: recipe, quality: .finalPhoto)
         // Reuse the developed pixels across both encoders without a CGImage
@@ -478,7 +579,7 @@ nonisolated final class FilmPhotoRenderer {
                     kCGImagePropertyExifFocalLenIn35mmFilm as String, kCGImagePropertyExifDateTimeOriginal as String,
                     kCGImagePropertyExifExposureBiasValue as String, kCGImagePropertyExifLensModel as String]
         let exif = sourceExif.filter { keys.contains($0.key) }
-        let name = "\(recipe.stock.rawValue)-\(shot.position.roll)-\(shot.position.frame)"
+        let name = shot.printName
         var files: [URL] = []
         // A retry starts from the immutable source. Keep only complete
         // renditions, including when HEIF failed or the second encode ran
@@ -489,6 +590,7 @@ nonisolated final class FilmPhotoRenderer {
         }
         let compression = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         func write(_ pixels: CIImage, suffix: String) throws {
+            let context = Self.encodingContext(for: pixels.extent.size)
             let image = pixels.settingProperties([kCGImagePropertyExifDictionary as String: exif])
             let file = folder.appendingPathComponent(name + suffix)
             let heic = file.appendingPathExtension("heic")
@@ -514,7 +616,8 @@ nonisolated final class FilmPhotoRenderer {
             // in the long-lived preview cache or during the plain encode.
             let framed = try FilmBorder().adding(to: plain, stock: recipe.stock, frame: shot.position.frame,
                                                  portrait: recipe.portrait, edgePosition: recipe.edgePosition,
-                                                 edgeWidth: recipe.edgeWidth, process: recipe.process)
+                                                 edgeWidth: recipe.edgeWidth, process: recipe.process,
+                                                 lut: FilmBorder.LUTMark(recipe.sceneLUT, position: shot.position))
             try write(framed, suffix: "")
         }
         if recipe.savePlain { try autoreleasepool { try write(plain, suffix: "-plain") } }

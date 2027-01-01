@@ -2,10 +2,11 @@
 import AVFoundation
 import CoreImage
 import Observation
+import QuartzCore
 import simd
 
-/// Explicit UI-test opt-in. Only the hardware and the final PhotoKit boundary
-/// are replaced. The finder, film processing, durable queue and navigation are real.
+/// Explicit UI-test opt-in. The finder, film processing, durable queue and
+/// navigation are real. Sensor, PhotoKit and optional Files inputs are local.
 nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
     private let queue = DispatchQueue(label: "FFFilm.camera.test-source")
     private var timer: DispatchSourceTimer?
@@ -16,22 +17,26 @@ nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
     private var controls = CameraControls()
     private var events: CameraEventHandler?
     private var meter = CameraMeter()
+    private var lightTracker = FilmLightTracker()
     private var exposureMeter = CameraExposureMeter()
     private var sensor: CVPixelBuffer?
     private var meterTime: TimeInterval = 0
     private let failingLens: String?
     private let captureIlluminant: Float?
+    private let supportsExposurePoint: Bool
 
     private let rejectedSignals: Set<CameraSignal>
     private var rejectOnceBeforeSetup: CameraSignal?
 
     init(failingLens: String? = nil, rejectedSignals: Set<CameraSignal> = [],
-         rejectOnceBeforeSetup: CameraSignal? = nil, captureIlluminant: Float? = nil, scene: CIImage? = nil) {
+         rejectOnceBeforeSetup: CameraSignal? = nil, captureIlluminant: Float? = nil, scene: CIImage? = nil,
+         supportsExposurePoint: Bool = true) {
         self.failingLens = failingLens
         self.rejectedSignals = rejectedSignals
         self.rejectOnceBeforeSetup = rejectOnceBeforeSetup
         self.captureIlluminant = captureIlluminant
         self.scene = scene ?? Self.defaultScene
+        self.supportsExposurePoint = supportsExposurePoint
     }
 
     func simulateInterruption(_ interrupted: Bool) {
@@ -90,6 +95,7 @@ nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
             self.events = events
             controls = CameraControls()
             meter = CameraMeter()
+            lightTracker = FilmLightTracker()
             exposureMeter = CameraExposureMeter()
             self.sensor = nil
             timer?.cancel()
@@ -115,10 +121,12 @@ nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
             front = lens.front
             let dimensions = CMVideoDimensions(width: Int32(scene.extent.height * stillScale),
                                                height: Int32(scene.extent.width * stillScale))
-            events(.configured(CameraSetup(lenses: lenses, lens: lens, signal: chosen, p3: true,
+            let setup = CameraSetup(lenses: lenses, lens: lens, signal: chosen, p3: true,
                 dimensions: dimensions, iso: lens.automatic ? nil : 32...3200, seconds: lens.automatic ? nil : 0.0002...1,
                 bias: -3...3, maxZoom: lens.automatic ? 8 : 4, manualFocus: !lens.front && !lens.automatic, focusPoint: true,
-                locks: lens.front ? [.exposure] : [.focus, .exposure])))
+                locks: lens.front ? [.exposure] : [.focus, .exposure], lensAperture: Double(meter.aperture),
+                supportsExposurePoint: supportsExposurePoint)
+            events(.configured(setup))
             if lens.id == failingLens {
                 events(.failed("negative.error.camera"))
                 return
@@ -144,9 +152,14 @@ nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 let image = self.landscape ? self.exposedScene.oriented(.left) : self.exposedScene
-                let frame = CameraFrame(image: image, rotation: self.landscape ? 0 : 90, meter: self.meter,
+                let angle: CGFloat = self.landscape ? 0 : 90
+                let field = self.lightTracker.update(sensor: sensor, rotation: angle, meter: self.meter,
+                                                     now: CACurrentMediaTime(), moving: false, reduced: false)
+                let frame = CameraFrame(image: image, rotation: angle, meter: self.meter,
                                         quality: .normal, sensor: sensor, previewCorrection: self.exposureEV,
-                                        systemExposureOffset: self.exposureEV)
+                                        systemExposureOffset: self.exposureEV, confirmedManual: self.controls.manual,
+                                        hardwareZoom: setup.cropsInRenderer ? 1 : self.controls.zoom,
+                                        metering: self.controls.metering, lightField: field)
                 events(.frame(frame, { _ in }))
             }
             self.timer = timer
@@ -262,7 +275,7 @@ nonisolated final class CameraFixture: CameraHardware, @unchecked Sendable {
                                                customExposure: true, supportsAE: true, range: range)
             meter = CameraMeter(kelvin: meter.kelvin)
             if let manual = values.manual {
-                meter.seconds = min(0.5, manual.seconds)
+                meter.seconds = min(0.5, max(0.0002, manual.sensorTime(native: Double(meter.aperture))))
                 meter.iso = manual.iso.rounded()
                 if let focus = manual.focus { meter.focus = focus }
             } else if let sensor {
@@ -303,6 +316,16 @@ final class CameraFixtureLibrary: CameraPhotoSaving {
     static let current = CameraFixtureLibrary()
     let defaults: UserDefaults
     let root: URL
+    /// The Files picker runs in a separate process. Replace only its URL
+    /// handoff in the isolated fixture, keeping the real importer and storage.
+    var lutFile: Result<URL, Error>? {
+        guard let text = ProcessInfo.processInfo.environment["FFFILM_CAMERA_LUT"] else { return nil }
+        return Result {
+            let file = root.appending(path: "Look.cube")
+            try Data(text.utf8).write(to: file, options: .atomic)
+            return file
+        }
+    }
     private var awaitingReply = false
     var marker: String { "camera-fixture-" + root.lastPathComponent + (awaitingReply ? "-submitted" : "") }
 

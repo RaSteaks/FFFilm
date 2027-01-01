@@ -750,11 +750,74 @@ private struct UnavailableRecordingResult: View {
     }
 }
 
+/// Keep partial input local so dismissing the sheet cannot change an estimate,
+/// overwrite a remembered rate or confirm a temporary card-speed fallback.
+private struct SensorFPSInput: View {
+    let store: CalculatorStore
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let rates = store.sensorRates
+        let value = store.sensorFps(from: draft)
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        TextField("field.sensorFps", text: $draft,
+                                  prompt: Text(verbatim: DisplayFormat.fps(store.settings.sensorFps)))
+                            .monospacedDigit()
+                            .numericKeyboard()
+                            .focused($focused)
+                            .accessibilityIdentifier("capture-sensor-fps-input")
+                        Text(verbatim: "fps").foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let range = rates.range {
+                            Text(verbatim: "\(DisplayFormat.fps(range.lowerBound)) – \(DisplayFormat.fps(range.upperBound)) fps")
+                            Text("field.sensorFps.precision")
+                        } else {
+                            Text("field.sensorFps.fixed")
+                            Text(verbatim: rates.presets.map { DisplayFormat.fps($0) }.joined(separator: " · "))
+                        }
+                        if !draft.isEmpty && value == nil {
+                            Label("field.sensorFps.invalid", systemImage: "exclamationmark.circle")
+                                .accessibilityIdentifier("capture-sensor-fps-error")
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("field.sensorFps.enter")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("shutter.library.cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("action.apply") {
+                        guard let value else { return }
+                        store.selectSensorFps(value)
+                        dismiss()
+                    }
+                    .disabled(value == nil)
+                    .accessibilityIdentifier("capture-sensor-fps-apply")
+                }
+            }
+        }
+        .frame(minWidth: 300, minHeight: 220)
+        .onAppear { focused = true }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+    }
+}
+
 private struct CaptureControls: View {
     let store: CalculatorStore
     let availableWidth: CGFloat
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var editingSensorFPS = false
     #if os(iOS)
     @State private var durationInitialized = false
     @State private var wheel = DurationComponents(hours: CaptureSettings.default.shootHours)
@@ -944,9 +1007,12 @@ private struct CaptureControls: View {
                 #endif
             } else {
                 #if os(iOS)
-                dialField("field.sensorFps", values: store.availableSensorFrameRates, selection: store.settings.sensorFps,
-                          identifier: "capture-sensor-fps-dial", label: { DisplayFormat.fps($0) },
-                          isNotch: { FrameRateNotch.contains($0) }, select: { store.selectSensorFps($0, persisting: false) },
+                let current = store.settings.sensorCadence
+                let stops = sensorStops
+                dialField("field.sensorFps", values: stops, selection: current,
+                          parking: stops.min { abs($0.fps - current.fps) < abs($1.fps - current.fps) },
+                          identifier: "capture-sensor-fps-dial", label: { DisplayFormat.fps($0.fps) },
+                          isNotch: { FrameRateNotch.contains($0.fps) }, select: { store.selectSensorFps($0.fps, persisting: false) },
                           settle: store.persistFormatSettings) { sensorFpsPicker }
                 #else
                 FieldCard("field.sensorFps") { sensorFpsPicker }
@@ -971,14 +1037,47 @@ private struct CaptureControls: View {
         .accessibilityIdentifier("capture-project-fps")
     }
 
+    private var sensorStops: [SensorCadence] {
+        store.availableSensorFrameRates.map { SensorCadence(fps: $0) }
+    }
+
     private var sensorFpsPicker: some View {
-        Picker("field.sensorFps", selection: Binding(get: { store.settings.sensorFps }, set: { pickFromMenu(); store.selectSensorFps($0) })) {
-            ForEach(store.availableSensorFrameRates, id: \.self) { fps in
-                Text(DisplayFormat.fps(fps)).tag(fps)
+        let current = store.settings.sensorCadence
+        let stops = sensorStops
+        return HStack(spacing: 4) {
+            Picker("field.sensorFps", selection: Binding(get: { store.settings.sensorCadence }, set: {
+                pickFromMenu()
+                store.selectSensorFps($0)
+            })) {
+                // Keep the literal tag distinct so selecting the nominal
+                // preset with the very same digits switches back to NTSC.
+                if !stops.contains(current) {
+                    Text(DisplayFormat.fps(current.fps)).tag(current)
+                }
+                ForEach(stops, id: \.self) { stop in
+                    if !current.typed || stop.fps != current.fps {
+                        Text(DisplayFormat.fps(stop.fps)).tag(stop)
+                    } else if stop.shutterFps != current.fps {
+                        Text(verbatim: DisplayFormat.shutterFrameRate(stop.shutterFps)).tag(stop)
+                    }
+                }
             }
+            .fieldPicker(compact: usesCompactLayout)
+            .accessibilityIdentifier("capture-sensor-fps")
+            Button { editingSensorFPS = true } label: {
+                Image(systemName: "keyboard")
+                    .frame(minWidth: Layout.controlHeight, minHeight: Layout.controlHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("field.sensorFps.enter")
+            .help("field.sensorFps.enter")
+            .accessibilityIdentifier("capture-sensor-fps-edit")
+            .sheet(isPresented: $editingSensorFPS) { SensorFPSInput(store: store) }
+            #if os(iOS)
+            .cameraLaunchBarrier(while: editingSensorFPS)
+            #endif
         }
-        .fieldPicker(compact: usesCompactLayout)
-        .accessibilityIdentifier("capture-sensor-fps")
     }
 
     private var mediaPicker: some View {
@@ -993,9 +1092,9 @@ private struct CaptureControls: View {
 
     #if os(iOS)
     /// Catalog choices keep their native menu as the readout; the dial below reaches every
-    /// stop with one swipe. Only supported catalog values are stops, so no typing is needed.
+    /// preset with one swipe. A typed rate parks beside its nearest preset.
     private func dialField<Value: Hashable, Readout: View>(
-        _ title: LocalizedStringKey, values: [Value], selection: Value, spacing: CGFloat = 56,
+        _ title: LocalizedStringKey, values: [Value], selection: Value, parking: Value? = nil, spacing: CGFloat = 56,
         identifier: String, label: @escaping (Value) -> String,
         isNotch: @escaping (Value) -> Bool = { _ in false }, select: @escaping (Value) -> Void,
         settle: @escaping () -> Void = {}, @ViewBuilder readout: () -> Readout
@@ -1003,9 +1102,9 @@ private struct CaptureControls: View {
         DialFieldCard(title, readout: readout) {
             // The dial owns detent feedback; the root skips settings changes the dials make.
             // Each detent recalculates; camera memory is saved once the dial settles.
-            RulerDial(values: values, selection: values.contains(selection) ? selection : nil,
+            RulerDial(values: values, selection: values.contains(selection) ? selection : nil, parking: parking,
                       spacing: spacing, identifier: identifier, accessibilityLabel: Text(title),
-                      label: label, accessibilityValue: label, isNotch: isNotch,
+                      label: label, accessibilityValue: label, customValueDescription: label(selection), isNotch: isNotch,
                       onSelect: select, onSettle: settle)
         }
     }

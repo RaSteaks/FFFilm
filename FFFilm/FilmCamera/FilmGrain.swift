@@ -14,7 +14,7 @@ nonisolated enum FilmGrain {
         if recipe.process == .original {
             return legacyField(stock: recipe.stock, shortSide: shortSide, extent: extent, offset: offset, gain: gain)
         }
-        if recipe.hasLayerExposure {
+        if recipe.hasLegacyGoldLayers {
             return densityField(stock: recipe.stock, shortSide: shortSide, extent: extent, offset: offset, minimum: minimum)
         }
         return field(stock: recipe.stock, shortSide: shortSide, extent: extent, offset: offset, gain: gain, minimum: minimum)
